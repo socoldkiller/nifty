@@ -9,10 +9,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use certpilot::api::{ApiState, bind_loopback, build_router, build_router_shared};
 use certpilot::config::{
-    AcmeConfig, ChallengeMode, Config, DeployConfig, DnsProviderConfig, ProviderId, TimingConfig,
-    UpnpConfig, all_provider_guides, match_provider_by_ns_hosts,
+    AcmeConfig, ChallengeMode, Config, DeployConfig, DnsProviderConfig, PortProtocol, ProviderId,
+    TimingConfig, TransportProto, UpnpConfig, all_provider_guides, match_provider_by_ns_hosts,
 };
-use certpilot::state::{EgressVerdict, EventBus, EventLevel, TaskStatus, WorkerId};
+use certpilot::state::{EgressVerdict, EventBus, EventLevel, MappedPort, TaskStatus, WorkerId};
 use certpilot::supervisor::{AutoExpose, SupervisorDeps, SupervisorRuntime};
 use certpilot::workers::BoxFuture;
 use certpilot::workers::acme::{
@@ -79,10 +79,11 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
 struct MockPortMapper {
     gw: Arc<Mutex<GatewayInfo>>,
     log: Arc<Mutex<Vec<String>>>,
-    adds: Arc<Mutex<Vec<(u16, SocketAddr)>>>,
-    table: Arc<Mutex<HashMap<u16, ExistingPortMapping>>>,
+    adds: Arc<Mutex<Vec<(TransportProto, u16, SocketAddr)>>>,
+    table: Arc<Mutex<HashMap<(TransportProto, u16), ExistingPortMapping>>>,
     tag: &'static str,
     available: Arc<AtomicBool>,
+    fail_udp: Arc<AtomicBool>,
     fail_after: Option<AtomicUsize>,
     reject_overwrite: bool,
 }
@@ -96,6 +97,7 @@ impl MockPortMapper {
             table: Arc::default(),
             tag: "upnp",
             available: Arc::new(AtomicBool::new(true)),
+            fail_udp: Arc::new(AtomicBool::new(false)),
             fail_after: None,
             reject_overwrite: false,
         }
@@ -108,41 +110,54 @@ impl PortMapper for MockPortMapper {
         Box::pin(async move { gw })
     }
 
-    fn add_port(&self, ext_port: u16, local_addr: SocketAddr, lease_secs: u32, desc: &str) -> BoxFuture<'_, Result<()>> {
+    fn add_port(&self, proto: TransportProto, ext_port: u16, local_addr: SocketAddr, lease_secs: u32, desc: &str) -> BoxFuture<'_, Result<()>> {
         if !self.available.load(Ordering::SeqCst) {
             let tag = self.tag;
             return Box::pin(async move { Err(anyhow!("{tag} unavailable")) });
         }
+        if proto == TransportProto::Udp && self.fail_udp.load(Ordering::SeqCst) {
+            let tag = self.tag;
+            return Box::pin(async move { Err(anyhow!("{tag} UDP unavailable for port {ext_port}")) });
+        }
         if let Some(left) = &self.fail_after {
             if left.load(Ordering::SeqCst) == 0 {
-                return Box::pin(async move { Err(anyhow!("UPnP gateway not found for TCP {ext_port}")) });
+                return Box::pin(async move { Err(anyhow!("UPnP gateway not found for {proto} {ext_port}")) });
             }
             left.fetch_sub(1, Ordering::SeqCst);
         }
+        let key = (proto, ext_port);
         let mut table = self.table.lock().unwrap();
-        if self.reject_overwrite && table.contains_key(&ext_port) {
-            return Box::pin(async move { Err(anyhow!("UPnP 718 ConflictInMappingEntry on TCP {ext_port}")) });
+        if self.reject_overwrite && table.contains_key(&key) {
+            return Box::pin(async move { Err(anyhow!("UPnP 718 ConflictInMappingEntry on {proto} {ext_port}")) });
         }
-        table.insert(ext_port, ExistingPortMapping {
+        table.insert(key, ExistingPortMapping {
             internal_client: local_addr.ip().to_string(),
             internal_port: local_addr.port(),
             lease_secs,
             description: desc.to_string(),
         });
         drop(table);
-        self.log.lock().unwrap().push(format!("{}_add:{ext_port}", self.tag));
-        self.adds.lock().unwrap().push((ext_port, local_addr));
+        let op = match proto {
+            TransportProto::Tcp => format!("{}_add:{ext_port}", self.tag),
+            TransportProto::Udp => format!("{}_add_udp:{ext_port}", self.tag),
+        };
+        self.log.lock().unwrap().push(op);
+        self.adds.lock().unwrap().push((proto, ext_port, local_addr));
         Box::pin(async { Ok(()) })
     }
 
-    fn remove_port(&self, ext_port: u16) -> BoxFuture<'_, Result<()>> {
-        self.table.lock().unwrap().remove(&ext_port);
-        self.log.lock().unwrap().push(format!("{}_remove:{ext_port}", self.tag));
+    fn remove_port(&self, proto: TransportProto, ext_port: u16) -> BoxFuture<'_, Result<()>> {
+        self.table.lock().unwrap().remove(&(proto, ext_port));
+        let op = match proto {
+            TransportProto::Tcp => format!("{}_remove:{ext_port}", self.tag),
+            TransportProto::Udp => format!("{}_remove_udp:{ext_port}", self.tag),
+        };
+        self.log.lock().unwrap().push(op);
         Box::pin(async { Ok(()) })
     }
 
-    fn find_port_mapping(&self, ext_port: u16) -> BoxFuture<'_, Option<ExistingPortMapping>> {
-        let entry = self.table.lock().unwrap().get(&ext_port).cloned();
+    fn find_port_mapping(&self, proto: TransportProto, ext_port: u16) -> BoxFuture<'_, Option<ExistingPortMapping>> {
+        let entry = self.table.lock().unwrap().get(&(proto, ext_port)).cloned();
         Box::pin(async move { entry })
     }
 }
@@ -301,7 +316,7 @@ fn test_config(dir: &tempfile::TempDir, local_port: u16, challenge: ChallengeMod
         },
         challenge,
         dns: Some(DnsProviderConfig::Cloudflare { api_token: "test-token".into() }),
-        upnp: UpnpConfig { enabled: true, external_port: 8443, local_port, lease_secs: 3600, description: "certpilot-test".into() },
+        upnp: UpnpConfig { enabled: true, protocol: PortProtocol::Tcp, external_port: 8443, local_port, lease_secs: 3600, description: "certpilot-test".into() },
         acme: AcmeConfig {
             staging: true,
             email: None,
@@ -1033,7 +1048,7 @@ async fn manual_check_transient_dns_failure_and_lan_change_converge() {
     // 3. LAN IP change alone triggers UPnP rebind to new LAN IP.
     samples.lock().unwrap().lan_ip = Some(lan2);
     let _ = guard.check_now().await;
-    assert!(mapper.adds.lock().unwrap().iter().any(|&(ext, addr)| ext == 8443 && addr == SocketAddr::new(lan2, local_port)));
+    assert!(mapper.adds.lock().unwrap().iter().any(|&(proto, ext, addr)| proto == TransportProto::Tcp && ext == 8443 && addr == SocketAddr::new(lan2, local_port)));
     guard.shutdown().await;
 }
 
@@ -1054,20 +1069,20 @@ async fn fallback_port_mapper_delegates_to_crab_nat_style_fallback_and_routes_cl
     assert!(info.upnp_available && info.wan_ip == Some(wan_ip));
 
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 8443);
-    mapper.add_port(8443, local, 3600, "test").await.unwrap();
-    mapper.remove_port(8443).await.unwrap();
+    mapper.add_port(TransportProto::Tcp, 8443, local, 3600, "test").await.unwrap();
+    mapper.remove_port(TransportProto::Tcp, 8443).await.unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["natpmp_add:8443", "natpmp_remove:8443"]);
 
     log.lock().unwrap().clear();
-    mapper.add_port(8443, local, 3600, "test").await.unwrap();
+    mapper.add_port(TransportProto::Tcp, 8443, local, 3600, "test").await.unwrap();
     upnp_ok.store(true, Ordering::SeqCst);
-    mapper.add_port(8443, local, 3600, "test").await.unwrap();
-    mapper.remove_port(8443).await.unwrap();
+    mapper.add_port(TransportProto::Tcp, 8443, local, 3600, "test").await.unwrap();
+    mapper.remove_port(TransportProto::Tcp, 8443).await.unwrap();
     assert_eq!(*log.lock().unwrap(), vec!["natpmp_add:8443", "upnp_add:8443", "natpmp_remove:8443", "upnp_remove:8443"]);
 
     let crab = CrabNatPortMapper::new(Duration::from_secs(1));
-    assert!(crab.add_port(0, local, 3600, "test").await.is_err());
-    assert!(crab.add_port(8443, SocketAddr::new(local.ip(), 0), 3600, "test").await.is_err());
+    assert!(crab.add_port(TransportProto::Tcp, 0, local, 3600, "test").await.is_err());
+    assert!(crab.add_port(TransportProto::Udp, 8443, SocketAddr::new(local.ip(), 0), 3600, "test").await.is_err());
 }
 
 #[tokio::test]
@@ -1178,7 +1193,7 @@ async fn config_validation_unvalidated_setup_load_and_ui_fixes() {
 async fn http01_ephemeral_port_borrow_restore_conflict_and_strict_bind() {
     let pub_ip = Ipv4Addr::new(120, 20, 30, 99);
     let gw = GatewayInfo { gateway_ip: Some(Ipv4Addr::new(192, 168, 1, 1)), wan_ip: Some(pub_ip), upnp_available: true };
-    let upnp = UpnpConfig { enabled: true, external_port: 443, local_port: 443, lease_secs: 3600, description: "certpilot-test".into() };
+    let upnp = UpnpConfig { enabled: true, protocol: PortProtocol::Tcp, external_port: 443, local_port: 443, lease_secs: 3600, description: "certpilot-test".into() };
     let timing = TimingConfig { op_timeout_secs: 1, ..Default::default() };
 
     let mk_ctx = |mapper: Arc<MockPortMapper>| {
@@ -1188,20 +1203,28 @@ async fn http01_ephemeral_port_borrow_restore_conflict_and_strict_bind() {
         SolverContext { ddns_domains: vec!["app.example.com".into()], dns, net, bus }
     };
 
-    // 1. Same-host TCP 80 mapping (e.g. local Nginx) is snapshotted, temporarily switched to random port, and restored.
+    // 1. Same-host TCP 80 mapping (e.g. local Nginx) is snapshotted, temporarily switched to random port, and restored,
+    //    while an existing UDP 80 mapping remains untouched.
     let nginx_entry = ExistingPortMapping {
         internal_client: "192.168.1.9".into(),
         internal_port: 80,
         lease_secs: 0,
         description: "nginx-http".into(),
     };
+    let udp80_entry = ExistingPortMapping {
+        internal_client: "192.168.1.9".into(),
+        internal_port: 80,
+        lease_secs: 3600,
+        description: "quic-80".into(),
+    };
     let mapper1 = Arc::new(MockPortMapper::new(gw.clone(), Arc::default()));
-    mapper1.table.lock().unwrap().insert(80, nginx_entry.clone());
+    mapper1.table.lock().unwrap().insert((TransportProto::Tcp, 80), nginx_entry.clone());
+    mapper1.table.lock().unwrap().insert((TransportProto::Udp, 80), udp80_entry.clone());
     let ctx1 = mk_ctx(Arc::clone(&mapper1));
     let m1_check = Arc::clone(&mapper1);
     run_http01_standalone(0, &ctx1, |bound_port, tokens| async move {
         assert!(bound_port > 0 && bound_port != 80);
-        let active = m1_check.table.lock().unwrap().get(&80).cloned().unwrap();
+        let active = m1_check.table.lock().unwrap().get(&(TransportProto::Tcp, 80)).cloned().unwrap();
         assert_eq!((active.internal_client.as_str(), active.internal_port, active.lease_secs, active.description.as_str()), ("192.168.1.9", bound_port, 180, "certpilot-test-http01"));
 
         tokens.write().unwrap().insert("tok-1".into(), "key-auth-1".into());
@@ -1212,16 +1235,17 @@ async fn http01_ephemeral_port_borrow_restore_conflict_and_strict_bind() {
         assert_eq!(resp.text().await.unwrap(), "key-auth-1");
         Ok(gen_test_cert("app.example.com"))
     }).await.unwrap();
-    assert_eq!(mapper1.table.lock().unwrap().get(&80), Some(&nginx_entry));
+    assert_eq!(mapper1.table.lock().unwrap().get(&(TransportProto::Tcp, 80)), Some(&nginx_entry));
+    assert_eq!(mapper1.table.lock().unwrap().get(&(TransportProto::Udp, 80)), Some(&udp80_entry));
 
     // 2. Strict router rejecting in-place overwrite (718) + ACME failure STILL restores original same-host mapping.
     let mut m2 = MockPortMapper::new(gw.clone(), Arc::default());
     m2.reject_overwrite = true;
-    m2.table.lock().unwrap().insert(80, nginx_entry.clone());
+    m2.table.lock().unwrap().insert((TransportProto::Tcp, 80), nginx_entry.clone());
     let mapper2 = Arc::new(m2);
     let ctx2 = mk_ctx(Arc::clone(&mapper2));
     assert!(run_http01_standalone(0, &ctx2, |_, _| async { Err(anyhow!("simulated ACME failure")) }).await.is_err());
-    assert_eq!(mapper2.table.lock().unwrap().get(&80), Some(&nginx_entry));
+    assert_eq!(mapper2.table.lock().unwrap().get(&(TransportProto::Tcp, 80)), Some(&nginx_entry));
 
     // 3. Cross-host TCP 80 mapping is refused without touching router table.
     let other_host = ExistingPortMapping {
@@ -1232,16 +1256,16 @@ async fn http01_ephemeral_port_borrow_restore_conflict_and_strict_bind() {
     };
     let log3 = Arc::new(Mutex::new(Vec::new()));
     let mapper3 = Arc::new(MockPortMapper::new(gw.clone(), Arc::clone(&log3)));
-    mapper3.table.lock().unwrap().insert(80, other_host.clone());
+    mapper3.table.lock().unwrap().insert((TransportProto::Tcp, 80), other_host.clone());
     let ctx3 = mk_ctx(Arc::clone(&mapper3));
     let err = run_http01_standalone(0, &ctx3, |_, _| async { Ok(gen_test_cert("app.example.com")) }).await.unwrap_err();
     assert!(err.to_string().contains("another LAN host"), "unexpected err: {err}");
-    assert_eq!(mapper3.table.lock().unwrap().get(&80), Some(&other_host));
+    assert_eq!(mapper3.table.lock().unwrap().get(&(TransportProto::Tcp, 80)), Some(&other_host));
     assert!(log3.lock().unwrap().is_empty());
 
     // 4. Stale certpilot HTTP-01 leftover on same host is removed after completion instead of restored.
     let mapper4 = Arc::new(MockPortMapper::new(gw, Arc::default()));
-    mapper4.table.lock().unwrap().insert(80, ExistingPortMapping {
+    mapper4.table.lock().unwrap().insert((TransportProto::Tcp, 80), ExistingPortMapping {
         internal_client: "192.168.1.9".into(),
         internal_port: 55555,
         lease_secs: 180,
@@ -1249,7 +1273,7 @@ async fn http01_ephemeral_port_borrow_restore_conflict_and_strict_bind() {
     });
     let ctx4 = mk_ctx(Arc::clone(&mapper4));
     run_http01_standalone(0, &ctx4, |_, _| async { Ok(gen_test_cert("app.example.com")) }).await.unwrap();
-    assert!(mapper4.table.lock().unwrap().get(&80).is_none());
+    assert!(mapper4.table.lock().unwrap().get(&(TransportProto::Tcp, 80)).is_none());
 
     // 5. Strict bind rejects IPv4-only conflict even when IPv6 [::]:port could bind independently.
     let v4_holder = TcpListener::bind("0.0.0.0:0").await.unwrap();
@@ -1258,4 +1282,238 @@ async fn http01_ephemeral_port_borrow_restore_conflict_and_strict_bind() {
     assert!(bind_http01_listeners(occupied, true, false).await.is_err());
     let (ephemeral, listeners) = bind_http01_listeners(0, true, false).await.unwrap();
     assert!(ephemeral > 0 && listeners.len() == 1);
+}
+
+#[tokio::test]
+async fn quic_dual_stack_tcp_udp_maps_renews_degrades_independently_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (local_port, _accept) = spawn_dummy_listener().await;
+    let pub_ip = Ipv4Addr::new(120, 20, 30, 77);
+
+    // 1. Both (TCP + UDP) maps same port on both protocols, exposes TLS 1.3 QUIC config, and cleans up both.
+    let log1 = Arc::new(Mutex::new(Vec::new()));
+    let (deps1, _) = live_deps(pub_ip, Arc::clone(&log1));
+    let mut cfg1 = test_config(&dir, local_port, ChallengeMode::Dns01);
+    cfg1.upnp.protocol = PortProtocol::Both;
+
+    let prepared = AutoExpose::prepare_with_deps(cfg1, deps1, EventBus::new()).await.unwrap();
+    let h3_tls = prepared.quic_tls_config().unwrap();
+    assert_eq!(h3_tls.alpn_protocols, vec![b"h3".to_vec()]);
+    let custom_tls = prepared.tls13_config(vec![b"hq-29".to_vec()]).unwrap();
+    assert_eq!(custom_tls.alpn_protocols, vec![b"hq-29".to_vec()]);
+
+    let guard1 = prepared.expose(local_port).await.unwrap();
+    let chk1 = guard1.check_now().await;
+    assert_eq!(chk1.local_port_listening, Some(true));
+    assert_eq!(
+        chk1.mapped_ports,
+        vec![
+            MappedPort { protocol: TransportProto::Tcp, external_port: 8443, local_port },
+            MappedPort { protocol: TransportProto::Udp, external_port: 8443, local_port },
+        ]
+    );
+    {
+        let seq = log1.lock().unwrap();
+        assert!(seq.contains(&"upnp_add:8443".to_string()) && seq.contains(&"upnp_add_udp:8443".to_string()));
+    }
+    guard1.shutdown().await;
+    {
+        let seq = log1.lock().unwrap();
+        assert!(seq.contains(&"upnp_remove:8443".to_string()) && seq.contains(&"upnp_remove_udp:8443".to_string()));
+    }
+
+    // 2. Partial degradation in Both mode: TCP succeeds, UDP fails -> Network Degraded without blocking TCP/DDNS,
+    //    and UDP self-heals on background renewal.
+    let log2 = Arc::new(Mutex::new(Vec::new()));
+    let bus2 = EventBus::new();
+    let (mut deps2, _) = live_deps(pub_ip, Arc::clone(&log2));
+    let gw = GatewayInfo { gateway_ip: Some(Ipv4Addr::new(192, 168, 1, 1)), wan_ip: Some(pub_ip), upnp_available: true };
+    let mapper2 = MockPortMapper::new(gw, Arc::clone(&log2));
+    let fail_udp = Arc::clone(&mapper2.fail_udp);
+    fail_udp.store(true, Ordering::SeqCst);
+    deps2.mapper = Arc::new(mapper2);
+
+    let mut cfg2 = test_config(&dir, local_port, ChallengeMode::Dns01);
+    cfg2.upnp.protocol = PortProtocol::Both;
+    cfg2.timing.upnp_renew_secs = 1;
+    let guard2 = AutoExpose::prepare_with_deps(cfg2, deps2, bus2.clone())
+        .await.unwrap().expose(local_port).await.unwrap();
+
+    let net_task = &bus2.snapshot().tasks[&WorkerId::Network];
+    assert_eq!(net_task.status, TaskStatus::Degraded);
+    assert!(net_task.last_error.as_deref().unwrap_or("").contains("UDP 8443"));
+    assert!(log2.lock().unwrap().contains(&"upnp_add:8443".to_string()));
+    assert!(log2.lock().unwrap().contains(&"dns_set:A:example.com".to_string()));
+    assert!(!log2.lock().unwrap().contains(&"upnp_add_udp:8443".to_string()));
+
+    fail_udp.store(false, Ordering::SeqCst);
+    wait_until("UDP mapping should self-heal on background renewal", || {
+        log2.lock().unwrap().contains(&"upnp_add_udp:8443".to_string())
+    }).await;
+    guard2.shutdown().await;
+    let seq2 = log2.lock().unwrap().clone();
+    assert!(seq2.contains(&"upnp_remove:8443".to_string()) && seq2.contains(&"upnp_remove_udp:8443".to_string()));
+}
+
+#[tokio::test]
+async fn udp_only_quic_skips_tcp_probe_fallback_tracks_proto_and_api_setup_handles_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let pub_ip = Ipv4Addr::new(120, 20, 30, 78);
+
+    // 1. UDP-only config with deploy.check_local_port=true does NOT fail TCP connect against an unopen port.
+    let log1 = Arc::new(Mutex::new(Vec::new()));
+    let (deps1, _) = live_deps(pub_ip, Arc::clone(&log1));
+    let mut cfg1 = test_config(&dir, 59998, ChallengeMode::Dns01);
+    cfg1.upnp.protocol = PortProtocol::Udp;
+    cfg1.deploy.check_local_port = true;
+
+    let guard1 = AutoExpose::start_daemon_with_deps(cfg1, deps1, EventBus::new()).await.expect("UDP-only daemon boot");
+    let chk1 = guard1.check_now().await;
+    assert_eq!(chk1.local_port_listening, None);
+    assert_eq!(chk1.mapped_ports, vec![MappedPort { protocol: TransportProto::Udp, external_port: 8443, local_port: 59998 }]);
+    {
+        let seq = log1.lock().unwrap();
+        assert!(seq.contains(&"upnp_add_udp:8443".to_string()));
+        assert!(!seq.contains(&"upnp_add:8443".to_string()));
+    }
+    guard1.shutdown().await;
+    assert!(log1.lock().unwrap().contains(&"upnp_remove_udp:8443".to_string()));
+
+    // 2. FallbackPortMapper tracks TCP and UDP owners independently on the same external port.
+    let log_fb = Arc::new(Mutex::new(Vec::new()));
+    let gw = GatewayInfo { gateway_ip: Some(Ipv4Addr::new(192, 168, 1, 1)), wan_ip: Some(pub_ip), upnp_available: true };
+    let primary = MockPortMapper::new(gw.clone(), Arc::clone(&log_fb));
+    primary.fail_udp.store(true, Ordering::SeqCst);
+    let mut fallback = MockPortMapper::new(gw, Arc::clone(&log_fb));
+    fallback.tag = "natpmp";
+    let fb_mapper = FallbackPortMapper::new(Arc::new(primary), Arc::new(fallback));
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 443);
+
+    fb_mapper.add_port(TransportProto::Tcp, 443, local, 3600, "h3").await.unwrap();
+    fb_mapper.add_port(TransportProto::Udp, 443, local, 3600, "h3").await.unwrap();
+    fb_mapper.remove_port(TransportProto::Tcp, 443).await.unwrap();
+    fb_mapper.remove_port(TransportProto::Udp, 443).await.unwrap();
+    assert_eq!(*log_fb.lock().unwrap(), vec!["upnp_add:443", "natpmp_add_udp:443", "upnp_remove:443", "natpmp_remove_udp:443"]);
+
+    // 3. POST /api/setup accepts "protocol": "both" and UI renders protocol selector.
+    let cfg_path = dir.path().join("quic-setup.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[acme]\naccount_path = {:?}\ncert_path = {:?}\nkey_path = {:?}\n",
+            dir.path().join("q-acct.json"),
+            dir.path().join("q-fullchain.pem"),
+            dir.path().join("q-privkey.pem"),
+        ),
+    ).unwrap();
+    let log_api = Arc::new(Mutex::new(Vec::new()));
+    let bus = EventBus::new();
+    let state = Arc::new(ApiState::new(bus.clone(), cfg_path.clone(), None, None, true));
+    let state_ref = Arc::clone(&state);
+    let log_factory = Arc::clone(&log_api);
+    let runtime = Arc::new(SupervisorRuntime::with_deps_factory(
+        bus.clone(),
+        move |_| Ok(live_deps(pub_ip, Arc::clone(&log_factory)).0),
+        move |net| state_ref.set_network_opt(net),
+    ));
+    state.set_runtime(Arc::clone(&runtime));
+    let app = build_router_shared(Arc::clone(&state));
+
+    let resp = app.clone().oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/api/setup")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({
+                "domain": "quic.example.com",
+                "key": "ak:sk",
+                "provider": "ali_dns",
+                "port": 443,
+                "protocol": "both"
+            }).to_string()))
+            .unwrap(),
+    ).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["protocol"], serde_json::json!("both"));
+    assert_eq!(Config::load(&cfg_path).unwrap().upnp.protocol, PortProtocol::Both);
+
+    wait_until("POST /api/setup with protocol=both should map TCP and UDP 443", || {
+        let s = log_api.lock().unwrap();
+        s.contains(&"upnp_add:443".to_string()) && s.contains(&"upnp_add_udp:443".to_string())
+    }).await;
+
+    let ui_resp = app.oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
+    let html = String::from_utf8(axum::body::to_bytes(ui_resp.into_body(), 1024 * 64).await.unwrap().to_vec()).unwrap();
+    assert!(html.contains("id=\"proto\"") && html.contains("TCP+UDP (QUIC/H3)"));
+
+    runtime.shutdown().await;
+    let seq_api = log_api.lock().unwrap().clone();
+    assert!(seq_api.contains(&"upnp_remove:443".to_string()) && seq_api.contains(&"upnp_remove_udp:443".to_string()));
+}
+
+#[tokio::test]
+async fn failed_upnp_map_stays_degraded_across_check_now_hides_from_mapped_ports_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (local_port, _accept) = spawn_dummy_listener().await;
+    let pub_ip = Ipv4Addr::new(120, 20, 30, 81);
+    let gw = GatewayInfo { gateway_ip: Some(Ipv4Addr::new(192, 168, 1, 1)), wan_ip: Some(pub_ip), upnp_available: true };
+
+    // 1. Complete mapping rejection (like OpenWrt ACL rejecting TCP 443):
+    //    - mapped_ports stays empty (never lies about unmapped port);
+    //    - subsequent check_now() preserves Degraded + last_error instead of washing to Ready;
+    //    - shutdown does not invoke remove_port for an unconfirmed port.
+    let log1 = Arc::new(Mutex::new(Vec::new()));
+    let bus1 = EventBus::new();
+    let (mut deps1, _) = live_deps(pub_ip, Arc::clone(&log1));
+    let mut m1 = MockPortMapper::new(gw.clone(), Arc::clone(&log1));
+    m1.fail_after = Some(AtomicUsize::new(0));
+    deps1.mapper = Arc::new(m1);
+
+    let mut cfg1 = test_config(&dir, local_port, ChallengeMode::Dns01);
+    cfg1.upnp.external_port = 443;
+    let guard1 = AutoExpose::prepare_with_deps(cfg1, deps1, bus1.clone())
+        .await.unwrap().expose(local_port).await.unwrap();
+
+    let chk1 = guard1.check_now().await;
+    assert!(chk1.mapped_ports.is_empty(), "failed port must not be reported in mapped_ports");
+    let net1 = &bus1.snapshot().tasks[&WorkerId::Network];
+    assert_eq!(net1.status, TaskStatus::Degraded);
+    assert!(net1.summary.contains("UPnP pending"));
+    assert!(net1.last_error.as_deref().unwrap_or("").contains("TCP 443"));
+    guard1.shutdown().await;
+    assert!(!log1.lock().unwrap().contains(&"upnp_remove:443".to_string()));
+
+    // 2. Partial Both failure (TCP succeeds, UDP fails):
+    //    - check_now() reports ONLY Tcp in mapped_ports and stays Degraded with UDP error;
+    //    - once UDP succeeds on background renewal, Network automatically recovers to Ready
+    //      and snapshot.last_check.mapped_ports reflects both Tcp & Udp.
+    let log2 = Arc::new(Mutex::new(Vec::new()));
+    let bus2 = EventBus::new();
+    let (mut deps2, _) = live_deps(pub_ip, Arc::clone(&log2));
+    let m2 = MockPortMapper::new(gw, Arc::clone(&log2));
+    let fail_udp = Arc::clone(&m2.fail_udp);
+    fail_udp.store(true, Ordering::SeqCst);
+    deps2.mapper = Arc::new(m2);
+
+    let mut cfg2 = test_config(&dir, local_port, ChallengeMode::Dns01);
+    cfg2.upnp.protocol = PortProtocol::Both;
+    cfg2.timing.upnp_renew_secs = 1;
+    let guard2 = AutoExpose::prepare_with_deps(cfg2, deps2, bus2.clone())
+        .await.unwrap().expose(local_port).await.unwrap();
+
+    let chk2 = guard2.check_now().await;
+    assert_eq!(chk2.mapped_ports, vec![MappedPort { protocol: TransportProto::Tcp, external_port: 8443, local_port }]);
+    let net2 = &bus2.snapshot().tasks[&WorkerId::Network];
+    assert_eq!(net2.status, TaskStatus::Degraded);
+    assert!(net2.last_error.as_deref().unwrap_or("").contains("UDP 8443"));
+
+    fail_udp.store(false, Ordering::SeqCst);
+    wait_until("Network should recover to Ready and report both Tcp+Udp once UDP self-heals", || {
+        let snap = bus2.snapshot();
+        snap.tasks[&WorkerId::Network].status == TaskStatus::Ready
+            && snap.tasks[&WorkerId::Network].last_error.is_none()
+            && snap.last_check.as_ref().is_some_and(|c| c.mapped_ports.len() == 2)
+    }).await;
+    guard2.shutdown().await;
 }

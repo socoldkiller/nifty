@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
+use crate::config::TransportProto;
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -65,12 +67,19 @@ impl EgressCheck {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MappedPort {
+    pub protocol: TransportProto,
+    pub external_port: u16,
+    pub local_port: u16,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckReport {
     pub checked_at_ms: i64,
     pub egress: EgressCheck,
     pub upnp_available: bool,
-    pub mapped_ports: Vec<(u16, u16)>,
+    pub mapped_ports: Vec<MappedPort>,
     pub local_port_listening: Option<bool>,
 }
 
@@ -167,6 +176,14 @@ impl EventBus {
         self.emit(worker, level, "task", msg);
     }
 
+    pub fn set_mapped_ports(&self, mapped_ports: Vec<MappedPort>) {
+        self.snap.send_modify(|s| {
+            if let Some(check) = &mut s.last_check {
+                check.mapped_ports = mapped_ports;
+            }
+        });
+    }
+
     pub fn set_check(&self, report: CheckReport) {
         let level = match report.egress.verdict {
             EgressVerdict::Verified => EventLevel::Info,
@@ -182,12 +199,18 @@ impl EventBus {
     }
 
     pub fn emit(&self, worker: WorkerId, level: EventLevel, kind: &'static str, message: impl Into<String>) {
+        let message = message.into();
+        match level {
+            EventLevel::Info => tracing::info!(?worker, kind, "{message}"),
+            EventLevel::Warn => tracing::warn!(?worker, kind, "{message}"),
+            EventLevel::Error => tracing::error!(?worker, kind, "{message}"),
+        }
         let _ = self.events.send(TaskEvent {
             ts_ms: now_ms(),
             worker,
             level,
             kind,
-            message: message.into(),
+            message,
         });
     }
 }

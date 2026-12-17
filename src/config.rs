@@ -342,10 +342,54 @@ impl fmt::Debug for DnsProviderConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportProto {
+    Tcp,
+    Udp,
+}
+
+impl fmt::Display for TransportProto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp => f.write_str("TCP"),
+            Self::Udp => f.write_str("UDP"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortProtocol {
+    #[default]
+    Tcp,
+    Udp,
+    Both,
+}
+
+impl PortProtocol {
+    pub fn transports(self) -> &'static [TransportProto] {
+        match self {
+            Self::Tcp => &[TransportProto::Tcp],
+            Self::Udp => &[TransportProto::Udp],
+            Self::Both => &[TransportProto::Tcp, TransportProto::Udp],
+        }
+    }
+
+    pub fn includes_tcp(self) -> bool {
+        matches!(self, Self::Tcp | Self::Both)
+    }
+
+    pub fn includes_udp(self) -> bool {
+        matches!(self, Self::Udp | Self::Both)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpnpConfig {
     pub enabled: bool,
+    pub protocol: PortProtocol,
     pub external_port: u16,
     pub local_port: u16,
     pub lease_secs: u32,
@@ -354,7 +398,14 @@ pub struct UpnpConfig {
 
 impl Default for UpnpConfig {
     fn default() -> Self {
-        Self { enabled: true, external_port: 443, local_port: 443, lease_secs: 3600, description: "certpilot".into() }
+        Self {
+            enabled: true,
+            protocol: PortProtocol::Tcp,
+            external_port: 443,
+            local_port: 443,
+            lease_secs: 3600,
+            description: "certpilot".into(),
+        }
     }
 }
 

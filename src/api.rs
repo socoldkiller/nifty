@@ -19,7 +19,7 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ChallengeMode, Config, DnsProviderConfig, ProviderId, all_provider_guides};
+use crate::config::{ChallengeMode, Config, DnsProviderConfig, PortProtocol, ProviderId, all_provider_guides};
 use crate::state::EventBus;
 use crate::supervisor::SupervisorRuntime;
 use crate::workers::dns::{build_dns_updater, detect_provider_by_ns, zone_origin};
@@ -298,6 +298,8 @@ struct SetupReq {
     #[serde(default)]
     external_port: Option<u16>,
     #[serde(default)]
+    protocol: Option<PortProtocol>,
+    #[serde(default)]
     http01_port: Option<u16>,
     #[serde(default)]
     wildcard: bool,
@@ -375,6 +377,7 @@ async fn api_setup(State(st): State<Arc<ApiState>>, Json(req): Json<SetupReq>) -
     cfg.dns = dns;
     let local_port = req.port.unwrap_or(443);
     cfg.upnp.enabled = upnp_enabled;
+    cfg.upnp.protocol = req.protocol.unwrap_or(PortProtocol::Tcp);
     cfg.upnp.local_port = local_port;
     cfg.upnp.external_port = req.external_port.or(req.port).unwrap_or(443);
     cfg.acme.staging = req.staging.unwrap_or(false);
@@ -404,6 +407,7 @@ async fn api_setup(State(st): State<Arc<ApiState>>, Json(req): Json<SetupReq>) -
         "domains": cfg.domains,
         "external_port": cfg.upnp.external_port,
         "local_port": cfg.upnp.local_port,
+        "protocol": cfg.upnp.protocol,
         "staging": cfg.acme.staging,
         "applied": applied,
         "restart_required": st.daemon_mode && !applied,

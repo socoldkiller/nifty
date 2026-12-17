@@ -42,6 +42,7 @@
     <div id="fields" class="row"></div>
     <div class="row">
       <label class="m" style="display:flex;align-items:center;gap:4px"><input id="upnp_en" type="checkbox" checked /> UPnP</label>
+      <div><select id="proto" title="端口映射协议"><option value="tcp">TCP</option><option value="both">TCP+UDP (QUIC/H3)</option><option value="udp">UDP (纯 QUIC)</option></select></div>
       <div style="width:95px"><input id="ext" type="number" value="443" placeholder="外网端口" /></div>
       <div style="width:95px"><input id="loc" type="number" value="443" placeholder="本机端口" /></div>
       <div class="g"><input id="hook" placeholder="Reload Hook（可选）" /></div>
@@ -77,7 +78,7 @@ async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}ca
     if(existingCfg){ savedProvider=cfg.dns.provider; savedDns=cfg.dns; }
   }
   renderProv(cfg.dns);
-  if(cfg.upnp){ $('upnp_en').checked=cfg.upnp.enabled!==false; $('ext').value=cfg.upnp.external_port??443; $('loc').value=cfg.upnp.local_port??443; }
+  if(cfg.upnp){ $('upnp_en').checked=cfg.upnp.enabled!==false; $('proto').value=cfg.upnp.protocol||'tcp'; $('ext').value=cfg.upnp.external_port??443; $('loc').value=cfg.upnp.local_port??443; }
   if(cfg.acme) $('stg').value=String(cfg.acme.staging===true);
   if(cfg.deploy?.reload_hook) $('hook').value=cfg.deploy.reload_hook;
 
@@ -145,7 +146,7 @@ async function saveCfg(){
     domains:$('domains').value.split(',').map(s=>s.trim()).filter(Boolean),
     challenge:isDns?{mode:'dns01'}:{mode:'http01_standalone',local_port:http01Port},
     dns,
-    upnp:{enabled:$('upnp_en').checked,external_port:+$('ext').value,local_port:+$('loc').value},
+    upnp:{enabled:$('upnp_en').checked,protocol:$('proto').value,external_port:+$('ext').value,local_port:+$('loc').value},
     acme:{staging:$('stg').value==='true'},
     deploy:{reload_hook:$('hook').value.trim()||null},
   };
@@ -163,7 +164,8 @@ async function runCheck(){
 }
 function drawChk(d){
   if(!d?.egress) return; const e=d.egress, gw=e.gateway_admin_url?` <a class="bang" href="${esc(e.gateway_admin_url)}" target="_blank" title="路由器后台">!</a>`:'';
-  $('chk').innerHTML=`<div>裁决:<b>${esc(e.verdict)}</b> v4:<b>${esc(e.selected_ipv4||'-')}</b> v6:<b>${esc(e.selected_ipv6||'-')}</b> UPnP:<b>${d.upnp_available?'可用':'不可用'}</b>${gw}</div>`
+  const maps=(d.mapped_ports||[]).map(m=>`${String(m.protocol||'').toUpperCase()} ${m.external_port}->${m.local_port}`).join(', ');
+  $('chk').innerHTML=`<div>裁决:<b>${esc(e.verdict)}</b> v4:<b>${esc(e.selected_ipv4||'-')}</b> v6:<b>${esc(e.selected_ipv6||'-')}</b> UPnP:<b>${d.upnp_available?'可用':'不可用'}</b>${maps?` 映射:<b>${esc(maps)}</b>`:''}${gw}</div>`
     +`<div class="m">${(e.samples||[]).map(s=>esc(s.source)+'='+esc(s.ip||s.error)).join(' | ')}</div>`
     +(e.advice||[]).map(a=>`<div class="hint">${esc(a)}</div>`).join('');
 }
@@ -171,7 +173,7 @@ function drawSnap(s){
   $('stage').textContent='stage: '+s.stage;
   $('cert').textContent='cert: '+(s.cert_days_left!=null?(s.cert_days_left+'d left'):'-');
   if(s.last_check) drawChk(s.last_check);
-  $('tasks').innerHTML=Object.values(s.tasks||{}).map(t=>`<div class="tbox"><b>${esc(t.worker)}</b> <span class="m">[${esc(t.status)}]</span><div class="m">${esc(t.summary)}</div></div>`).join('');
+  $('tasks').innerHTML=Object.values(s.tasks||{}).map(t=>`<div class="tbox"><b>${esc(t.worker)}</b> <span class="m">[${esc(t.status)}]</span><div class="m">${esc(t.summary)}</div>${t.last_error?`<div class="m" style="color:var(--w)">${esc(t.last_error)}</div>`:''}</div>`).join('');
 }
 </script>
 </body>

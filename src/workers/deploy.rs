@@ -7,7 +7,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, DeployConfig, TimingConfig};
+use crate::config::{Config, DeployConfig, PortProtocol, TimingConfig};
 use crate::state::{EventBus, EventLevel, TaskStatus, WorkerId};
 use crate::workers::acme::CertEvent;
 use crate::workers::network::probe_local_port;
@@ -16,6 +16,7 @@ use crate::workers::network::probe_local_port;
 pub struct DeployWorker {
     cfg: DeployConfig,
     timing: TimingConfig,
+    protocol: PortProtocol,
     local_port: u16,
     cert_path: PathBuf,
     key_path: PathBuf,
@@ -27,6 +28,7 @@ impl DeployWorker {
         Self {
             cfg: cfg.deploy.clone(),
             timing: cfg.timing.clone(),
+            protocol: cfg.upnp.protocol,
             local_port: cfg.upnp.local_port,
             cert_path: cfg.acme.cert_path.clone(),
             key_path: cfg.acme.key_path.clone(),
@@ -43,14 +45,23 @@ impl DeployWorker {
                 self.run_hook(cmd).await?;
             }
             if self.cfg.check_local_port {
-                let backoff = ConstantBuilder::new().with_delay(Duration::from_millis(250)).without_max_times();
-                let check = || async {
-                    ensure!(probe_local_port(self.local_port).await, "localhost:{} not listening", self.local_port);
-                    Ok(())
-                };
-                tokio::time::timeout(self.timing.port_wait_timeout(), check.retry(backoff))
-                    .await
-                    .map_err(|_| anyhow!("localhost:{} not listening", self.local_port))??;
+                if self.protocol.includes_tcp() {
+                    let backoff = ConstantBuilder::new().with_delay(Duration::from_millis(250)).without_max_times();
+                    let check = || async {
+                        ensure!(probe_local_port(self.local_port).await, "localhost:{} not listening", self.local_port);
+                        Ok(())
+                    };
+                    tokio::time::timeout(self.timing.port_wait_timeout(), check.retry(backoff))
+                        .await
+                        .map_err(|_| anyhow!("localhost:{} not listening", self.local_port))??;
+                } else {
+                    self.bus.emit(
+                        WorkerId::Deploy,
+                        EventLevel::Info,
+                        "deploy",
+                        format!("skipped TCP local port check for UDP-only port :{}", self.local_port),
+                    );
+                }
             }
             Ok(())
         }.await;

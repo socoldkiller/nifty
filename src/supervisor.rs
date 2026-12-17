@@ -48,6 +48,10 @@ pub struct PreparedExpose {
 
 impl PreparedExpose {
     pub fn tls_config(&self) -> Result<Arc<ServerConfig>> { self.acme.resolver().server_config() }
+    pub fn tls13_config(&self, alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>> {
+        self.acme.resolver().server_config_tls13(alpn_protocols)
+    }
+    pub fn quic_tls_config(&self) -> Result<Arc<ServerConfig>> { self.tls13_config(vec![b"h3".to_vec()]) }
     pub fn resolver(&self) -> Arc<DynamicCertResolver> { self.acme.resolver() }
     pub fn bus(&self) -> EventBus { self.bus.clone() }
     pub async fn expose(self, local_port: u16) -> Result<RunningGuard> {
@@ -66,6 +70,10 @@ pub struct RunningGuard {
 impl RunningGuard {
     pub fn bus(&self) -> EventBus { self.bus.clone() }
     pub fn tls_config(&self) -> Result<Arc<ServerConfig>> { self.acme.resolver().server_config() }
+    pub fn tls13_config(&self, alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>> {
+        self.acme.resolver().server_config_tls13(alpn_protocols)
+    }
+    pub fn quic_tls_config(&self) -> Result<Arc<ServerConfig>> { self.tls13_config(vec![b"h3".to_vec()]) }
     pub fn network(&self) -> Arc<NetworkWorker> { Arc::clone(&self.net) }
     pub async fn check_now(&self) -> CheckReport { self.net.check_now().await }
     pub async fn renew_now(&self, force: bool) -> Result<()> { self.acme.renew(force).await?; Ok(()) }
@@ -187,7 +195,7 @@ async fn finish_expose(
 ) -> Result<RunningGuard> {
     net.set_local_port(local_port).await;
     bus.set_stage("gate_upnp");
-    net.map_port_best_effort(cfg.upnp.external_port, local_port).await;
+    net.map_business_port_best_effort(cfg.upnp.external_port, local_port).await;
 
     bus.set_stage("gate_ddns");
     let domains = cfg.ddns_domains();

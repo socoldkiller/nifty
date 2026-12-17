@@ -62,6 +62,17 @@ impl DynamicCertResolver {
                 .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
         ))
     }
+
+    /// Build a TLS 1.3-only `ServerConfig` with custom ALPN (e.g. `vec![b"h3".to_vec()]` for QUIC / HTTP/3).
+    pub fn server_config_tls13(self: &Arc<Self>, alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
+        cfg.alpn_protocols = alpn_protocols;
+        Ok(Arc::new(cfg))
+    }
 }
 
 impl ResolvesServerCert for DynamicCertResolver {
