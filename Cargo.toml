@@ -1,0 +1,52 @@
+[package]
+name = "certpilot"
+version = "0.1.0"
+edition = "2024"
+description = "Non-gateway Rust UPnP + DDNS + ACME (DNS-01/HTTP-01) orchestrator with SSE task events and home-broadband egress checks"
+
+[lib]
+name = "certpilot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "certpilot"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:tracing-subscriber"]
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+axum = "0.8"
+backon = { version = "1", default-features = false, features = ["std", "tokio-sleep"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"], optional = true }
+crab_nat = "0.8"
+dns-update = "0.6"
+hickory-resolver = "0.25"
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+instant-acme = { version = "0.8", features = ["rcgen", "aws-lc-rs"] }
+local-ip-address = "0.6"
+netdev = { version = "0.48", default-features = false, features = ["gateway"] }
+psl = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stunclient = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "process"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+x509-parser = "0.18"
+
+[dev-dependencies]
+rcgen = "0.14"
+tempfile = "3"
+tokio-rustls = "0.26"
+tower = { version = "0.5", features = ["util"] }

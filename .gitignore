@@ -1,0 +1,5 @@
+/target
+/data
+certpilot.toml
+.DS_Store
+.idea/

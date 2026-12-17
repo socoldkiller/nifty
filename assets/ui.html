@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CertPilot</title>
+<style>
+  :root{--bg:#0f172a;--card:#1e293b;--m:#94a3b8;--t:#f1f5f9;--a:#38bdf8;--w:#f59e0b;--b:#334155}
+  *{box-sizing:border-box} body{margin:0;font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--t)}
+  .wrap{max-width:920px;margin:20px auto;padding:0 14px;display:grid;gap:14px}
+  .card{background:var(--card);border:1px solid var(--b);border-radius:10px;padding:16px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0} .g{flex:1;min-width:180px}
+  input,select{background:#0b1220;color:var(--t);border:1px solid var(--b);border-radius:6px;padding:7px 9px;width:100%}
+  input[type=checkbox]{width:auto}
+  button{background:var(--a);color:#082f49;border:0;border-radius:6px;padding:7px 12px;font-weight:600;cursor:pointer}
+  button.s{background:#334155;color:var(--t)} .m{color:var(--m);font-size:12px}
+  .bang{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:var(--w);color:#111;font-weight:800;text-decoration:none}
+  .tasks{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px}
+  .tbox,.log{background:#0b1220;border:1px solid var(--b);border-radius:8px;padding:8px}
+  .log{height:170px;overflow:auto;font:12px/1.5 ui-monospace,monospace}
+  .hint{background:#0b1220;border-left:3px solid var(--w);padding:6px 10px;border-radius:4px;font-size:12px;margin:6px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <b>CertPilot</b> <span class="m" id="stage">stage: init</span> · <span class="m" id="cert">cert: -</span> · <span class="m" id="sse">SSE...</span>
+    <div class="m">纯本机控制面 (127.0.0.1)，不转发业务流量</div>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:space-between"><b>1. 家宽出口与网络体检</b><button class="s" onclick="runCheck()">立即 Check</button></div>
+    <div id="chk" class="m">点击 Check 执行 UPnP WAN + STUN + 直连 HTTP 交叉验证。</div>
+  </div>
+  <div class="card">
+    <b>2. 域名与 DNS 凭证</b>
+    <div class="row">
+      <div class="g"><input id="domains" placeholder="域名（逗号分隔，支持 *.example.com）" onblur="detectNs()" /></div>
+      <div><select id="mode" onchange="toggleHttp01()"><option value="dns01">DNS-01 (推荐)</option><option value="http01">HTTP-01 (临时 80)</option></select></div>
+      <div id="http01_box" style="width:110px;display:none"><input id="http01_port" type="number" value="0" placeholder="0=随机" title="HTTP-01 本机监听端口（UPnP 模式填 0 自动随机端口）" /></div>
+      <div class="row" style="margin:0"><select id="prov" onchange="renderProv()"></select><a id="bang" class="bang" href="#" target="_blank" title="直达创建 API 密钥">!</a></div>
+    </div>
+    <div id="hints" class="hint"></div>
+    <div id="fields" class="row"></div>
+    <div class="row">
+      <label class="m" style="display:flex;align-items:center;gap:4px"><input id="upnp_en" type="checkbox" checked /> UPnP</label>
+      <div style="width:95px"><input id="ext" type="number" value="443" placeholder="外网端口" /></div>
+      <div style="width:95px"><input id="loc" type="number" value="443" placeholder="本机端口" /></div>
+      <div class="g"><input id="hook" placeholder="Reload Hook（可选）" /></div>
+      <div><select id="stg"><option value="false">Production</option><option value="true">Staging</option></select></div>
+    </div>
+    <div class="row"><button class="s" onclick="verifyDns()">验权</button><button onclick="saveCfg()">保存配置</button><span id="msg" class="m"></span></div>
+  </div>
+  <div class="card">
+    <b>3. Worker 任务状态 &amp; SSE 事件流</b>
+    <div class="tasks" id="tasks" style="margin:8px 0"></div>
+    <div class="log" id="logs"></div>
+  </div>
+</div>
+<script>
+let guides=[], existingCfg=false, savedProvider=null, savedDns=null;
+const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toggleHttp01(){ $('http01_box').style.display=$('mode').value==='http01'?'':'none'; }
+async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}catch{return {ok:false,error:t||('HTTP '+r.status)};} }
+(async()=>{
+  guides=await readJson(await fetch('/api/providers'));
+  $('prov').innerHTML=guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}</option>`).join('');
+  const c=await readJson(await fetch('/api/config'));
+  existingCfg=!!c.exists;
+  const cfg=c.config||{};
+  if(existingCfg && cfg.domains) $('domains').value=cfg.domains.join(', ');
+  if(cfg.challenge?.mode){
+    $('mode').value=cfg.challenge.mode==='dns01'?'dns01':'http01';
+    if(cfg.challenge.local_port!=null) $('http01_port').value=cfg.challenge.local_port;
+  }
+  toggleHttp01();
+  if(cfg.dns?.provider){
+    $('prov').value=cfg.dns.provider;
+    if(existingCfg){ savedProvider=cfg.dns.provider; savedDns=cfg.dns; }
+  }
+  renderProv(cfg.dns);
+  if(cfg.upnp){ $('upnp_en').checked=cfg.upnp.enabled!==false; $('ext').value=cfg.upnp.external_port??443; $('loc').value=cfg.upnp.local_port??443; }
+  if(cfg.acme) $('stg').value=String(cfg.acme.staging===true);
+  if(cfg.deploy?.reload_hook) $('hook').value=cfg.deploy.reload_hook;
+
+  const es=new EventSource('/api/events');
+  es.onopen=()=>$('sse').textContent='SSE connected';
+  es.onerror=()=>$('sse').textContent='SSE reconnecting...';
+  es.addEventListener('snapshot',e=>drawSnap(JSON.parse(e.data)));
+  es.addEventListener('task_event',e=>appendLog(JSON.parse(e.data)));
+})();
+function appendLog(ev){
+  const el=document.createElement('div');
+  el.textContent=`[${new Date(ev.ts_ms).toLocaleTimeString()}] [${ev.level}] [${ev.worker}/${ev.kind}] ${ev.message}`;
+  const logs=$('logs'); logs.appendChild(el);
+  while(logs.childNodes.length>200) logs.removeChild(logs.firstChild);
+  logs.scrollTop=logs.scrollHeight;
+}
+function renderProv(prefill){
+  const g=guides.find(x=>x.id===$('prov').value)||guides[0]; if(!g) return;
+  const src=prefill||(savedDns&&savedDns.provider===g.id?savedDns:null);
+  const keepSecret=existingCfg&&savedProvider===g.id;
+  $('bang').href=g.token_url; $('hints').innerHTML=g.hints.map(h=>'• '+esc(h)).join('<br>');
+  $('fields').innerHTML=g.fields.map(f=>{
+    const isSec=/secret|token/.test(f);
+    const val=(src&&src.provider===g.id&&!isSec&&src[f])?esc(src[f]):'';
+    const ph=isSec&&keepSecret?`${f}（留空保持已存密钥）`:f;
+    return `<div class="g"><input id="f_${f}" type="${isSec?'password':'text'}" value="${val}" placeholder="${esc(ph)}" /></div>`;
+  }).join('');
+}
+function dnsCfg(){
+  const g=guides.find(x=>x.id===$('prov').value)||guides[0];
+  const obj={provider:g.id};
+  for(const f of g.fields){
+    const val=($('f_'+f)?.value||'').trim();
+    if(f==='region') obj[f]=val||null;
+    else if(f==='algorithm') obj[f]=val||'hmac-sha256';
+    else obj[f]=val;
+  }
+  return obj;
+}
+async function detectNs(){
+  const d=$('domains').value.split(',')[0].trim(); if(!d) return;
+  const r=await fetch('/api/detect-ns',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:d})});
+  if(r.ok){
+    const j=await readJson(r);
+    if(j.provider){
+      if($('prov').value!==j.provider){ $('prov').value=j.provider; renderProv(); }
+      $('msg').textContent='自动识别为 '+j.provider;
+    }
+  }
+}
+async function verifyDns(){
+  const d=$('domains').value.split(',')[0].trim()||'example.com';
+  const r=await fetch('/api/verify-dns',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:d,dns:dnsCfg()})});
+  const j=await readJson(r);
+  $('msg').textContent=(j.ok?'✅ ':'❌ ')+(j.message||j.error||'请求失败');
+}
+async function saveCfg(){
+  const rawHttpPort=$('http01_port').value.trim();
+  const http01Port=rawHttpPort===''?0:+rawHttpPort;
+  const isDns=$('mode').value==='dns01';
+  const rawDns=dnsCfg();
+  const hasAnySecret=Object.entries(rawDns).some(([k,v])=>/secret|token/.test(k)&&v);
+  const dns=(!isDns&&!hasAnySecret&&savedProvider!==rawDns.provider)?null:rawDns;
+  const cfg={
+    domains:$('domains').value.split(',').map(s=>s.trim()).filter(Boolean),
+    challenge:isDns?{mode:'dns01'}:{mode:'http01_standalone',local_port:http01Port},
+    dns,
+    upnp:{enabled:$('upnp_en').checked,external_port:+$('ext').value,local_port:+$('loc').value},
+    acme:{staging:$('stg').value==='true'},
+    deploy:{reload_hook:$('hook').value.trim()||null},
+  };
+  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
+  const j=await readJson(r);
+  if(j.ok){ existingCfg=true; savedProvider=cfg.dns?.provider||null; savedDns=cfg.dns; $('msg').textContent='已保存 '+j.path+(j.applied?'（已热生效）':(j.restart_required?'（重启生效）':'')); }
+  else $('msg').textContent='失败: '+(j.error||'请求失败');
+}
+async function runCheck(){
+  $('chk').textContent='检测中...';
+  const r=await fetch('/api/check',{method:'POST'});
+  const j=await readJson(r);
+  if(!r.ok||!j?.egress){ $('chk').textContent='检测失败: '+(j?.error||('HTTP '+r.status)); return; }
+  drawChk(j);
+}
+function drawChk(d){
+  if(!d?.egress) return; const e=d.egress, gw=e.gateway_admin_url?` <a class="bang" href="${esc(e.gateway_admin_url)}" target="_blank" title="路由器后台">!</a>`:'';
+  $('chk').innerHTML=`<div>裁决:<b>${esc(e.verdict)}</b> v4:<b>${esc(e.selected_ipv4||'-')}</b> v6:<b>${esc(e.selected_ipv6||'-')}</b> UPnP:<b>${d.upnp_available?'可用':'不可用'}</b>${gw}</div>`
+    +`<div class="m">${(e.samples||[]).map(s=>esc(s.source)+'='+esc(s.ip||s.error)).join(' | ')}</div>`
+    +(e.advice||[]).map(a=>`<div class="hint">${esc(a)}</div>`).join('');
+}
+function drawSnap(s){
+  $('stage').textContent='stage: '+s.stage;
+  $('cert').textContent='cert: '+(s.cert_days_left!=null?(s.cert_days_left+'d left'):'-');
+  if(s.last_check) drawChk(s.last_check);
+  $('tasks').innerHTML=Object.values(s.tasks||{}).map(t=>`<div class="tbox"><b>${esc(t.worker)}</b> <span class="m">[${esc(t.status)}]</span><div class="m">${esc(t.summary)}</div></div>`).join('');
+}
+</script>
+</body>
+</html>
