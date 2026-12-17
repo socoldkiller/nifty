@@ -4,7 +4,12 @@ pub mod state;
 pub mod supervisor;
 pub mod workers;
 
-pub use config::{ChallengeMode, Config, DnsProviderConfig, PortProtocol, ProviderGuide, ProviderId, TransportProto};
-pub use state::{CheckReport, EgressCheck, EgressVerdict, EventBus, MappedPort, SystemSnapshot, TaskEvent};
-pub use supervisor::{AutoExpose, PreparedExpose, RunningGuard, SupervisorDeps, SupervisorRuntime};
-pub use workers::acme::DynamicCertResolver;
+pub use config::{
+    ChallengeMode, Config, DnsProviderConfig, DnsProviderGuide, DnsProviderId, IpProtocol,
+    PortMappingMode,
+};
+pub use state::{
+    EventBus, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus, SystemSnapshot, TaskEvent,
+};
+pub use supervisor::{CertPilot, HotReloadDaemon, RunningService, ServiceBackends};
+pub use workers::acme::{CertRenewalResult, DynamicCertResolver};

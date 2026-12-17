@@ -5,106 +5,139 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 
-use crate::config::TransportProto;
+use crate::config::IpProtocol;
 
 pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkerId { Supervisor, Network, Dns, Acme, Deploy }
+pub enum WorkerId {
+    Supervisor,
+    Network,
+    Dns,
+    Acme,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskStatus { Idle, Running, Ready, Degraded, Error }
+pub enum TaskStatus {
+    Idle,
+    Running,
+    Ready,
+    Degraded,
+    Error,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EventLevel { Info, Warn, Error }
+pub enum EventLevel {
+    Info,
+    Warn,
+    Error,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TaskState {
     pub worker: WorkerId,
     pub status: TaskStatus,
     pub summary: String,
-    pub last_run_ms: Option<i64>,
-    pub next_run_ms: Option<i64>,
     pub last_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EgressVerdict { Verified, ProxyInterference, CgnatOrDoubleNat, MultiEgressDrift, NoPublicIp }
+pub enum PublicIpStatus {
+    Verified,
+    ProxyInterference,
+    CgnatOrDoubleNat,
+    MultiEgressDrift,
+    NoPublicIp,
+}
 
 #[derive(Clone, Debug, Serialize)]
-pub struct IpSourceSample {
+pub struct IpSample {
     pub source: String,
     pub ip: Option<IpAddr>,
     pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct EgressCheck {
-    pub verdict: EgressVerdict,
+pub struct PublicIpReport {
+    pub verdict: PublicIpStatus,
     pub selected_ipv4: Option<Ipv4Addr>,
     pub selected_ipv6: Option<Ipv6Addr>,
     pub lan_ip: Option<IpAddr>,
     pub gateway_ip: Option<Ipv4Addr>,
     pub gateway_admin_url: Option<String>,
-    pub wan_ip: Option<Ipv4Addr>,
-    pub samples: Vec<IpSourceSample>,
+    pub samples: Vec<IpSample>,
     pub advice: Vec<String>,
 }
 
-impl EgressCheck {
-    /// Returns trusted DDNS target IPs `(ipv4, ipv6)` if at least one family is writable.
+impl PublicIpReport {
     pub fn ddns_targets(&self) -> Option<(Option<Ipv4Addr>, Option<Ipv6Addr>)> {
-        let ipv4 = matches!(self.verdict, EgressVerdict::Verified | EgressVerdict::ProxyInterference)
-            .then_some(self.selected_ipv4)
-            .flatten();
+        let ipv4 = matches!(
+            self.verdict,
+            PublicIpStatus::Verified | PublicIpStatus::ProxyInterference
+        )
+        .then_some(self.selected_ipv4)
+        .flatten();
         (ipv4.is_some() || self.selected_ipv6.is_some()).then_some((ipv4, self.selected_ipv6))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MappedPort {
-    pub protocol: TransportProto,
+    pub protocol: IpProtocol,
     pub external_port: u16,
     pub local_port: u16,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct CheckReport {
-    pub checked_at_ms: i64,
-    pub egress: EgressCheck,
+pub struct NetworkReport {
+    pub egress: PublicIpReport,
     pub upnp_available: bool,
     pub mapped_ports: Vec<MappedPort>,
-    pub local_port_listening: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SystemSnapshot {
     pub stage: String,
     pub tasks: BTreeMap<WorkerId, TaskState>,
-    pub last_check: Option<CheckReport>,
+    pub last_check: Option<NetworkReport>,
     pub cert_days_left: Option<i64>,
 }
 
 impl Default for SystemSnapshot {
     fn default() -> Self {
-        let tasks = [WorkerId::Supervisor, WorkerId::Network, WorkerId::Dns, WorkerId::Acme, WorkerId::Deploy]
-            .into_iter()
-            .map(|worker| (worker, TaskState {
+        let tasks = [
+            WorkerId::Supervisor,
+            WorkerId::Network,
+            WorkerId::Dns,
+            WorkerId::Acme,
+        ]
+        .into_iter()
+        .map(|worker| {
+            (
                 worker,
-                status: TaskStatus::Idle,
-                summary: "waiting".into(),
-                last_run_ms: None,
-                next_run_ms: None,
-                last_error: None,
-            }))
-            .collect();
-        Self { stage: "init".into(), tasks, last_check: None, cert_days_left: None }
+                TaskState {
+                    worker,
+                    status: TaskStatus::Idle,
+                    summary: "waiting".into(),
+                    last_error: None,
+                },
+            )
+        })
+        .collect();
+        Self {
+            stage: "init".into(),
+            tasks,
+            last_check: None,
+            cert_days_left: None,
+        }
     }
 }
 
@@ -124,7 +157,9 @@ pub struct EventBus {
 }
 
 impl Default for EventBus {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EventBus {
@@ -135,9 +170,26 @@ impl EventBus {
         }
     }
 
-    pub fn snapshot(&self) -> SystemSnapshot { self.snap.borrow().clone() }
-    pub fn subscribe_snapshot(&self) -> watch::Receiver<SystemSnapshot> { self.snap.subscribe() }
-    pub fn subscribe(&self) -> broadcast::Receiver<TaskEvent> { self.events.subscribe() }
+    pub fn snapshot(&self) -> SystemSnapshot {
+        self.snap.borrow().clone()
+    }
+    pub fn subscribe_snapshot(&self) -> watch::Receiver<SystemSnapshot> {
+        self.snap.subscribe()
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<TaskEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn reset(&self, stage: impl Into<String>) {
+        let stage = stage.into();
+        self.snap.send_modify(|s| {
+            *s = SystemSnapshot {
+                stage: stage.clone(),
+                ..Default::default()
+            }
+        });
+        self.emit(WorkerId::Supervisor, EventLevel::Info, "stage", stage);
+    }
 
     pub fn set_stage(&self, stage: impl Into<String>) {
         let stage = stage.into();
@@ -154,7 +206,6 @@ impl EventBus {
         worker: WorkerId,
         status: TaskStatus,
         summary: impl Into<String>,
-        next_run_ms: Option<i64>,
         last_error: Option<String>,
     ) {
         let summary = summary.into();
@@ -162,17 +213,20 @@ impl EventBus {
             worker,
             status,
             summary: summary.clone(),
-            last_run_ms: Some(now_ms()),
-            next_run_ms,
             last_error: last_error.clone(),
         };
-        self.snap.send_modify(|s| { s.tasks.insert(worker, st); });
+        self.snap.send_modify(|s| {
+            s.tasks.insert(worker, st);
+        });
         let level = match status {
             TaskStatus::Error => EventLevel::Error,
             TaskStatus::Degraded => EventLevel::Warn,
             _ => EventLevel::Info,
         };
-        let msg = last_error.map_or(summary.clone(), |e| format!("{summary}: {e}"));
+        let msg = match last_error {
+            Some(e) => format!("{summary}: {e}"),
+            None => summary,
+        };
         self.emit(worker, level, "task", msg);
     }
 
@@ -184,21 +238,30 @@ impl EventBus {
         });
     }
 
-    pub fn set_check(&self, report: CheckReport) {
+    pub fn set_check(&self, report: NetworkReport) {
         let level = match report.egress.verdict {
-            EgressVerdict::Verified => EventLevel::Info,
-            EgressVerdict::ProxyInterference => EventLevel::Warn,
+            PublicIpStatus::Verified => EventLevel::Info,
+            PublicIpStatus::ProxyInterference => EventLevel::Warn,
             _ => EventLevel::Error,
         };
         let msg = format!(
             "verdict={:?} v4={:?} v6={:?} upnp={}",
-            report.egress.verdict, report.egress.selected_ipv4, report.egress.selected_ipv6, report.upnp_available
+            report.egress.verdict,
+            report.egress.selected_ipv4,
+            report.egress.selected_ipv6,
+            report.upnp_available
         );
         self.snap.send_modify(|s| s.last_check = Some(report));
         self.emit(WorkerId::Network, level, "ip_check", msg);
     }
 
-    pub fn emit(&self, worker: WorkerId, level: EventLevel, kind: &'static str, message: impl Into<String>) {
+    pub fn emit(
+        &self,
+        worker: WorkerId,
+        level: EventLevel,
+        kind: &'static str,
+        message: impl Into<String>,
+    ) {
         let message = message.into();
         match level {
             EventLevel::Info => tracing::info!(?worker, kind, "{message}"),

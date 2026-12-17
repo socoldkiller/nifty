@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,13 +19,15 @@ use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, watch};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-pub use crate::config::write_atomic;
-use crate::config::{AcmeConfig, ChallengeMode, Config};
-use crate::state::{EventBus, EventLevel, TaskStatus, WorkerId, now_ms};
+use crate::config::{
+    AcmeConfig, ChallengeMode, Config, normalize_domain, strip_wildcard, write_atomic,
+};
+use crate::state::{EventBus, EventLevel, TaskStatus, WorkerId};
 use crate::workers::BoxFuture;
 use crate::workers::dns::DnsWorker;
 use crate::workers::network::{EPHEMERAL_PORT_LEASE_SECS, NetworkWorker};
@@ -37,41 +38,59 @@ pub struct DynamicCertResolver {
 }
 
 impl DynamicCertResolver {
-    pub fn load_pem(&self, cert_pem: &str, key_pem: &str) -> Result<()> {
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-            .collect::<std::result::Result<_, _>>()
-            .context("parse cert PEM")?;
-        ensure!(!certs.is_empty(), "empty cert PEM");
-        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse private key PEM")?;
+    fn parse_cert_and_key(cert_pem: &str, key_pem: &str) -> Result<(CertInfo, Arc<CertifiedKey>)> {
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .collect::<std::result::Result<_, _>>()
+                .context("parse cert PEM")?;
+        let leaf = certs.first().ok_or_else(|| anyhow!("empty cert PEM"))?;
+        let info = inspect_der(leaf.as_ref())?;
+        let key =
+            PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse private key PEM")?;
         let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|e| anyhow!("unsupported key: {e}"))?;
         let ck = CertifiedKey::new(certs, signing);
-        ck.keys_match().map_err(|e| anyhow!("certificate and private key do not match: {e}"))?;
-        self.current.store(Arc::new(Some(Arc::new(ck))));
+        ck.keys_match()
+            .map_err(|e| anyhow!("certificate and private key do not match: {e}"))?;
+        Ok((info, Arc::new(ck)))
+    }
+
+    pub fn load_pem(&self, cert_pem: &str, key_pem: &str) -> Result<()> {
+        let (_, ck) = Self::parse_cert_and_key(cert_pem, key_pem)?;
+        self.current.store(Arc::new(Some(ck)));
         Ok(())
     }
 
-    pub fn is_loaded(&self) -> bool { self.current.load().is_some() }
-
-    pub fn server_config(self: &Arc<Self>) -> Result<Arc<ServerConfig>> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        Ok(Arc::new(
-            ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
-        ))
-    }
-
-    /// Build a TLS 1.3-only `ServerConfig` with custom ALPN (e.g. `vec![b"h3".to_vec()]` for QUIC / HTTP/3).
-    pub fn server_config_tls13(self: &Arc<Self>, alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
+    fn build_server_config(
+        self: &Arc<Self>,
+        tls13_only: bool,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Arc<ServerConfig>> {
+        let b = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ));
+        let b = if tls13_only {
+            b.with_protocol_versions(&[&rustls::version::TLS13])?
+        } else {
+            b.with_safe_default_protocol_versions()?
+        };
+        let mut cfg = b
             .with_no_client_auth()
             .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
         cfg.alpn_protocols = alpn_protocols;
         Ok(Arc::new(cfg))
+    }
+
+    pub fn server_config(self: &Arc<Self>) -> Result<Arc<ServerConfig>> {
+        self.build_server_config(false, Vec::new())
+    }
+
+    /// Build a TLS 1.3-only `ServerConfig` with custom ALPN (e.g. `vec![b"h3".to_vec()]` for QUIC / HTTP/3).
+    pub fn server_config_tls13(
+        self: &Arc<Self>,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Result<Arc<ServerConfig>> {
+        self.build_server_config(true, alpn_protocols)
     }
 }
 
@@ -104,24 +123,24 @@ impl CertInfo {
     }
 }
 
-fn normalize_domain(d: &str) -> String {
-    d.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-pub fn inspect_cert(cert_pem: &str) -> Result<CertInfo> {
-    let first = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .next()
-        .ok_or_else(|| anyhow!("empty cert chain"))??;
-    let (_, cert) = x509_parser::parse_x509_certificate(first.as_ref()).map_err(|e| anyhow!("x509 parse: {e}"))?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+fn inspect_der(der: &[u8]) -> Result<CertInfo> {
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(der).map_err(|e| anyhow!("x509 parse: {e}"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     let dns_names = cert
         .subject_alternative_name()
         .map_err(|e| anyhow!("x509 SAN parse: {e}"))?
         .map(|ext| {
-            ext.value.general_names.iter().filter_map(|gn| match gn {
-                x509_parser::extensions::GeneralName::DNSName(n) => Some(normalize_domain(n)),
-                _ => None,
-            }).collect()
+            ext.value
+                .general_names
+                .iter()
+                .filter_map(|gn| match gn {
+                    x509_parser::extensions::GeneralName::DNSName(n) => Some(normalize_domain(n)),
+                    _ => None,
+                })
+                .collect()
         })
         .unwrap_or_default();
     Ok(CertInfo {
@@ -131,37 +150,39 @@ pub fn inspect_cert(cert_pem: &str) -> Result<CertInfo> {
     })
 }
 
-pub fn cert_days_left(cert_pem: &str) -> Result<i64> { Ok(inspect_cert(cert_pem)?.days_left) }
-
-/// Compute the RFC 8555 §8.4 DNS-01 TXT FQDN for an ACME identifier (strips leading `*.`).
-pub fn dns01_challenge_fqdn(identifier: &str) -> String {
-    format!("_acme-challenge.{}", normalize_domain(identifier.trim().trim_start_matches("*.")))
+pub fn inspect_cert(cert_pem: &str) -> Result<CertInfo> {
+    let first = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .next()
+        .ok_or_else(|| anyhow!("empty cert chain"))??;
+    inspect_der(first.as_ref())
 }
 
-/// Separate staging and production ACME account files so switching `staging` never reuses wrong creds.
+pub fn read_cert_days_left(path: &Path) -> Option<i64> {
+    inspect_cert(&std::fs::read_to_string(path).ok()?)
+        .ok()
+        .map(|i| i.days_left)
+}
+
+pub fn dns01_challenge_fqdn(identifier: &str) -> String {
+    format!("_acme-challenge.{}", strip_wildcard(identifier))
+}
+
 pub fn account_path_for_env(path: &Path, staging: bool) -> PathBuf {
-    if !staging { return path.to_path_buf(); }
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("acme-account");
-    if stem.ends_with(".staging") { return path.to_path_buf(); }
+    if !staging {
+        return path.to_path_buf();
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("acme-account");
+    if stem.ends_with(".staging") {
+        return path.to_path_buf();
+    }
     let name = match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => format!("{stem}.staging.{ext}"),
         None => format!("{stem}.staging"),
     };
     path.with_file_name(name)
-}
-
-/// Verify serialized ACME `AccountCredentials` JSON belongs to `expected_dir`.
-pub fn account_creds_match_dir(raw_json: &str, expected_dir: &str) -> bool {
-    fn url_host(u: &str) -> Option<&str> { u.split("://").nth(1).and_then(|s| s.split('/').next()) }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) else { return false; };
-    if let Some(dir) = v.get("directory").and_then(|d| d.as_str()) {
-        return dir == expected_dir;
-    }
-    v.get("id").and_then(|d| d.as_str()).is_some_and(|id| url_host(expected_dir).is_some() && url_host(expected_dir) == url_host(id))
-}
-
-pub fn read_cert_days_left(path: &Path) -> Option<i64> {
-    cert_days_left(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -170,264 +191,353 @@ pub struct IssuedCert {
     pub key_pem: String,
 }
 
-pub struct SolverContext {
+pub struct ChallengeContext {
     pub ddns_domains: Vec<String>,
     pub dns: Arc<DnsWorker>,
     pub net: Arc<NetworkWorker>,
     pub bus: EventBus,
+    pub cancel: CancellationToken,
 }
 
-pub trait AcmeBackend: Send + Sync {
-    fn issue<'a>(&'a self, domains: &'a [String], challenge: &'a ChallengeMode, ctx: &'a SolverContext) -> BoxFuture<'a, Result<IssuedCert>>;
+pub trait AcmeClient: Send + Sync {
+    fn issue<'a>(
+        &'a self,
+        domains: &'a [String],
+        challenge: &'a ChallengeMode,
+        ctx: &'a ChallengeContext,
+    ) -> BoxFuture<'a, Result<IssuedCert>>;
 }
 
-pub struct LiveAcmeBackend {
+pub struct LetsEncryptClient {
     cfg: AcmeConfig,
 }
 
-impl LiveAcmeBackend {
-    pub fn new(cfg: AcmeConfig) -> Self { Self { cfg } }
+impl LetsEncryptClient {
+    pub fn new(cfg: AcmeConfig) -> Self {
+        Self { cfg }
+    }
 
     async fn account(&self) -> Result<Account> {
         let builder = Account::builder()?;
-        let dir = if self.cfg.staging { LetsEncrypt::Staging.url() } else { LetsEncrypt::Production.url() };
+        let dir = if self.cfg.staging {
+            LetsEncrypt::Staging.url()
+        } else {
+            LetsEncrypt::Production.url()
+        };
         let path = account_path_for_env(&self.cfg.account_path, self.cfg.staging);
         if path.exists() {
-            let raw = std::fs::read_to_string(&path)?;
-            if account_creds_match_dir(&raw, dir) {
-                return Ok(builder.from_credentials(serde_json::from_str::<AccountCredentials>(&raw)?).await?);
-            }
-            tracing::warn!(path = %path.display(), staging = self.cfg.staging, "ACME account credentials mismatch target directory; registering new account");
+            return Ok(builder
+                .from_credentials(serde_json::from_str::<AccountCredentials>(
+                    &std::fs::read_to_string(&path)?,
+                )?)
+                .await?);
         }
         let mailto = self.cfg.email.as_ref().map(|e| format!("mailto:{e}"));
         let contact: Vec<&str> = mailto.iter().map(String::as_str).collect();
         let (acc, creds) = builder
-            .create(&NewAccount { contact: &contact, terms_of_service_agreed: true, only_return_existing: false }, dir.into(), None)
+            .create(
+                &NewAccount {
+                    contact: &contact,
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                dir.into(),
+                None,
+            )
             .await?;
         write_atomic(&path, &serde_json::to_vec_pretty(&creds)?, true)?;
         Ok(acc)
     }
 }
 
-impl AcmeBackend for LiveAcmeBackend {
-    fn issue<'a>(&'a self, domains: &'a [String], challenge: &'a ChallengeMode, ctx: &'a SolverContext) -> BoxFuture<'a, Result<IssuedCert>> {
+impl AcmeClient for LetsEncryptClient {
+    fn issue<'a>(
+        &'a self,
+        domains: &'a [String],
+        challenge: &'a ChallengeMode,
+        ctx: &'a ChallengeContext,
+    ) -> BoxFuture<'a, Result<IssuedCert>> {
         Box::pin(async move {
-            let ids: Vec<_> = domains.iter().map(|d| Identifier::Dns(normalize_domain(d))).collect();
-            let mut order = self.account().await?.new_order(&NewOrder::new(&ids)).await?;
+            let ids: Vec<_> = domains
+                .iter()
+                .map(|d| Identifier::Dns(normalize_domain(d)))
+                .collect();
+            let mut order = self
+                .account()
+                .await?
+                .new_order(&NewOrder::new(&ids))
+                .await?;
             match challenge {
                 ChallengeMode::Dns01 => issue_dns01(&mut order, ctx).await,
-                ChallengeMode::Http01Standalone { local_port } => issue_http01(&mut order, *local_port, ctx).await,
+                ChallengeMode::Http01Standalone { local_port } => {
+                    issue_http01(&mut order, *local_port, ctx).await
+                }
             }
         })
+    }
+}
+
+struct TxtCleanupGuard {
+    dns: Arc<DnsWorker>,
+    written: Vec<(String, String)>,
+}
+
+impl TxtCleanupGuard {
+    async fn cleanup(mut self) {
+        for (fqdn, val) in std::mem::take(&mut self.written) {
+            let _ = self.dns.remove_txt(&fqdn, &val).await;
+        }
+    }
+}
+
+impl Drop for TxtCleanupGuard {
+    fn drop(&mut self) {
+        if !self.written.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let (dns, written) = (Arc::clone(&self.dns), std::mem::take(&mut self.written));
+            handle.spawn(async move {
+                for (fqdn, val) in written {
+                    let _ = dns.remove_txt(&fqdn, &val).await;
+                }
+            });
+        }
     }
 }
 
 /// Write all DNS-01 TXT records first, wait for propagation, run `on_ready`, and always clean up.
-pub async fn run_dns01_batch<F: FnOnce() -> Fut, Fut: Future<Output = Result<IssuedCert>>>(
-    dns: &DnsWorker,
+pub async fn run_dns01_batch(
+    dns: &Arc<DnsWorker>,
     challenges: &[(String, String)],
-    on_ready: F,
+    cancel: &CancellationToken,
+    on_ready: impl AsyncFnOnce() -> Result<IssuedCert>,
 ) -> Result<IssuedCert> {
-    let mut written = Vec::with_capacity(challenges.len());
-    let res = async {
-        for (domain, val) in challenges {
-            let fqdn = dns01_challenge_fqdn(domain);
-            dns.add_txt(&fqdn, val).await?;
-            written.push((fqdn, val.clone()));
-        }
-        for (fqdn, val) in &written {
-            dns.wait_txt(fqdn, val).await?;
-        }
-        on_ready().await
-    }.await;
-    for (fqdn, val) in written {
-        let _ = dns.remove_txt(&fqdn, &val).await;
-    }
+    let mut guard = TxtCleanupGuard {
+        dns: Arc::clone(dns),
+        written: Vec::with_capacity(challenges.len()),
+    };
+    let res = {
+        let work = async {
+            for (domain, val) in challenges {
+                let fqdn = dns01_challenge_fqdn(domain);
+                dns.add_txt(&fqdn, val).await?;
+                guard.written.push((fqdn, val.clone()));
+            }
+            for (fqdn, val) in &guard.written {
+                dns.wait_txt(fqdn, val).await?;
+            }
+            on_ready().await
+        };
+        tokio::select! { biased; _ = cancel.cancelled() => Err(anyhow!("DNS-01 challenge cancelled")), r = work => r }
+    };
+    guard.cleanup().await;
     res
 }
 
-async fn issue_dns01(order: &mut instant_acme::Order, ctx: &SolverContext) -> Result<IssuedCert> {
-    let mut challenges = Vec::new();
-    {
-        let mut auths = order.authorizations();
-        while let Some(auth) = auths.next().await {
-            let mut auth = auth?;
-            if auth.status == AuthorizationStatus::Valid { continue; }
-            let ch = auth.challenge(ChallengeType::Dns01).ok_or_else(|| anyhow!("no dns-01 challenge"))?;
-            challenges.push((ch.identifier().to_string(), ch.key_authorization().dns_value()));
+async fn for_each_pending_challenge(
+    order: &mut instant_acme::Order,
+    ty: ChallengeType,
+    ready: bool,
+    mut f: impl FnMut(&mut instant_acme::ChallengeHandle<'_>),
+) -> Result<()> {
+    let mut auths = order.authorizations();
+    while let Some(auth) = auths.next().await {
+        let mut auth = auth?;
+        if auth.status == AuthorizationStatus::Valid {
+            continue;
+        }
+        let mut ch = auth
+            .challenge(ty.clone())
+            .ok_or_else(|| anyhow!("no {ty:?} challenge"))?;
+        f(&mut ch);
+        if ready {
+            ch.set_ready().await?;
         }
     }
-    run_dns01_batch(&ctx.dns, &challenges, || async {
-        {
-            let mut auths = order.authorizations();
-            while let Some(auth) = auths.next().await {
-                let mut auth = auth?;
-                if auth.status == AuthorizationStatus::Valid { continue; }
-                auth.challenge(ChallengeType::Dns01).ok_or_else(|| anyhow!("no dns-01 challenge"))?.set_ready().await?;
-            }
-        }
+    Ok(())
+}
+
+async fn issue_dns01(
+    order: &mut instant_acme::Order,
+    ctx: &ChallengeContext,
+) -> Result<IssuedCert> {
+    let mut challenges = Vec::new();
+    for_each_pending_challenge(order, ChallengeType::Dns01, false, |ch| {
+        challenges.push((
+            ch.identifier().to_string(),
+            ch.key_authorization().dns_value(),
+        ));
+    })
+    .await?;
+    run_dns01_batch(&ctx.dns, &challenges, &ctx.cancel, async || {
+        for_each_pending_challenge(order, ChallengeType::Dns01, true, |_| {}).await?;
         finalize(order).await
-    }).await
+    })
+    .await
 }
 
-async fn v6_covers_v4(v6: &TcpListener, port: u16) -> bool {
-    let probe = async {
-        let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
-        let cport = client.local_addr().ok()?.port();
-        loop {
-            let (_, peer) = v6.accept().await.ok()?;
-            let loopback = match peer.ip() {
-                IpAddr::V4(v4) => v4.is_loopback(),
-                IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
-            };
-            if loopback && peer.port() == cport {
-                drop(client);
-                return Some(());
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_millis(80), probe).await.ok().flatten().is_some()
-}
-
-/// Bind HTTP-01 listener(s) strictly for the required address families (`local_port = 0` allocates
-/// an OS ephemeral port). Rejects silent single-stack conflicts when both v4 and v6 are required.
-pub async fn bind_http01_listeners(local_port: u16, need_v4: bool, need_v6: bool) -> Result<(u16, Vec<TcpListener>)> {
-    ensure!(need_v4 || need_v6, "HTTP-01 listener requires at least IPv4 or IPv6");
-    match (need_v4, need_v6) {
-        (true, false) => {
-            let v4 = TcpListener::bind(("0.0.0.0", local_port))
+pub async fn bind_http01_listeners(
+    local_port: u16,
+    need_v4: bool,
+    need_v6: bool,
+) -> Result<(u16, Vec<TcpListener>)> {
+    ensure!(
+        need_v4 || need_v6,
+        "HTTP-01 listener requires at least IPv4 or IPv6"
+    );
+    if !need_v4 {
+        let v6 = TcpListener::bind(("::", local_port))
+            .await
+            .with_context(|| format!("bind [::]:{local_port}"))?;
+        return Ok((v6.local_addr()?.port(), vec![v6]));
+    }
+    let v4 = TcpListener::bind(("0.0.0.0", local_port))
+        .await
+        .with_context(|| format!("bind 0.0.0.0:{local_port}"))?;
+    let port = v4.local_addr()?.port();
+    if !need_v6 {
+        return Ok((port, vec![v4]));
+    }
+    match TcpListener::bind(("::", port)).await {
+        Ok(v6) => Ok((port, vec![v4, v6])),
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            drop(v4);
+            let v6 = TcpListener::bind(("::", port))
                 .await
-                .with_context(|| format!("failed to bind IPv4 HTTP-01 listener on 0.0.0.0:{local_port}"))?;
-            let port = v4.local_addr()?.port();
-            Ok((port, vec![v4]))
-        }
-        (false, true) => {
-            let v6 = TcpListener::bind(("::", local_port))
-                .await
-                .with_context(|| format!("failed to bind IPv6 HTTP-01 listener on [::]:{local_port}"))?;
-            let port = v6.local_addr()?.port();
+                .with_context(|| format!("bind [::]:{port}"))?;
             Ok((port, vec![v6]))
         }
-        (true, true) => {
-            let v6 = TcpListener::bind(("::", local_port))
-                .await
-                .with_context(|| format!("failed to bind IPv6 HTTP-01 listener on [::]:{local_port}"))?;
-            let port = v6.local_addr()?.port();
-            match TcpListener::bind(("0.0.0.0", port)).await {
-                Ok(v4) => Ok((port, vec![v6, v4])),
-                Err(e) if e.kind() == ErrorKind::AddrInUse && v6_covers_v4(&v6, port).await => Ok((port, vec![v6])),
-                Err(e) => Err(e).with_context(|| format!("failed to bind IPv4 HTTP-01 listener on 0.0.0.0:{port}")),
-            }
-        }
-        (false, false) => unreachable!(),
+        Err(e) => Err(e).with_context(|| format!("bind [::]:{port}")),
     }
 }
 
-/// Run an HTTP-01 standalone session: bind local listener(s) (supporting `local_port = 0` random
-/// port with UPnP), safely borrow/restore router TCP 80, sync DDNS if configured, invoke `op`,
-/// and always shut down the listener + release/restore router TCP 80.
-pub async fn run_http01_standalone<F, Fut>(
+pub async fn run_http01_standalone(
     local_port: u16,
-    ctx: &SolverContext,
-    op: F,
-) -> Result<IssuedCert>
-where
-    F: FnOnce(u16, Arc<RwLock<HashMap<String, String>>>) -> Fut,
-    Fut: Future<Output = Result<IssuedCert>>,
-{
+    ctx: &ChallengeContext,
+    op: impl AsyncFnOnce(u16, Arc<RwLock<HashMap<String, String>>>) -> Result<IssuedCert>,
+) -> Result<IssuedCert> {
     let r = ctx.net.check_now().await;
-    let (v4, v6) = r.egress.ddns_targets().ok_or_else(|| anyhow!("HTTP-01 requires a verified public IP"))?;
-
-    let upnp_on = ctx.net.upnp_enabled();
-    let (bind_port, need_v4, need_v6, sync_v6) = match (v4.is_some(), v6.is_some()) {
-        (true, false) => (local_port, true, false, false),
-        (false, true) => {
-            if upnp_on && local_port == 0 {
-                (80, false, true, true)
-            } else if upnp_on && local_port != 80 {
-                bail!("IPv6-only HTTP-01 requires local_port=80 (IPv6 has no UPnP port forwarding; set upnp.enabled=false if behind a local reverse proxy)");
-            } else {
-                (local_port, false, true, true)
+    let (v4, v6) = r
+        .egress
+        .ddns_targets()
+        .ok_or_else(|| anyhow!("HTTP-01 requires a verified public IP"))?;
+    let (bind_port, need_v4, need_v6, sync_v6) =
+        match (v4.is_some(), v6.is_some(), ctx.net.upnp_enabled()) {
+            (true, false, _) => (local_port, true, false, false),
+            (false, true, true) if local_port == 0 => (80, false, true, true),
+            (false, true, true) if local_port != 80 => {
+                bail!("IPv6-only HTTP-01 requires local_port=80 (IPv6 has no UPnP port forwarding)")
             }
-        }
-        (true, true) => {
-            if upnp_on && local_port != 80 {
+            (false, true, _) => (local_port, false, true, true),
+            (true, true, true) if local_port != 80 => {
                 ctx.bus.emit(
-                    WorkerId::Acme,
-                    EventLevel::Warn,
-                    "cert",
-                    format!(
-                        "public IPv6 detected while HTTP-01 uses local_port={local_port} with UPnP; IPv6 cannot be UPnP-forwarded to non-80 ports (using IPv4 UPnP path)"
-                    ),
-                );
+                WorkerId::Acme,
+                EventLevel::Warn,
+                "cert",
+                format!(
+                    "IPv6 detected with UPnP HTTP-01 local_port={local_port}; using IPv4 UPnP path"
+                ),
+            );
                 (local_port, true, false, false)
-            } else {
-                (local_port, true, true, true)
             }
-        }
-        (false, false) => unreachable!(),
-    };
+            (true, true, _) => (local_port, true, true, true),
+            (false, false, _) => unreachable!(),
+        };
 
     let (bound_port, listeners) = bind_http01_listeners(bind_port, need_v4, need_v6).await?;
     let tokens: Arc<RwLock<HashMap<String, String>>> = Arc::default();
     let stop = CancellationToken::new();
+    let _stop_guard = stop.clone().drop_guard();
     let app = Router::new()
-        .route("/.well-known/acme-challenge/{token}", get(|AxumPath(t): AxumPath<String>, State(m): State<Arc<RwLock<HashMap<String, String>>>>| async move {
-            m.read().unwrap().get(&t).cloned().map_or((StatusCode::NOT_FOUND, String::new()), |v| (StatusCode::OK, v))
-        }))
+        .route(
+            "/.well-known/acme-challenge/{token}",
+            get(
+                |AxumPath(t): AxumPath<String>,
+                 State(m): State<Arc<RwLock<HashMap<String, String>>>>| async move {
+                    m.read()
+                        .unwrap()
+                        .get(&t)
+                        .cloned()
+                        .map_or((StatusCode::NOT_FOUND, String::new()), |v| {
+                            (StatusCode::OK, v)
+                        })
+                },
+            ),
+        )
         .with_state(Arc::clone(&tokens));
-    let srvs: Vec<_> = listeners.into_iter().map(|listener| {
-        let (s, app) = (stop.clone(), app.clone());
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).with_graceful_shutdown(async move { s.cancelled().await }).await;
+    let srvs: Vec<_> = listeners
+        .into_iter()
+        .map(|l| {
+            let (s, app) = (stop.clone(), app.clone());
+            tokio::spawn(async move {
+                let _ = axum::serve(l, app)
+                    .with_graceful_shutdown(async move { s.cancelled().await })
+                    .await;
+            })
         })
-    }).collect();
+        .collect();
 
     let mut borrowed = None;
-    let res = async {
-        if v4.is_some() {
-            borrowed = Some(ctx.net.borrow_port(80, bound_port, EPHEMERAL_PORT_LEASE_SECS).await?);
-        }
-        if ctx.dns.is_configured() {
-            let ddns_v6 = sync_v6.then_some(v6).flatten();
-            for domain in &ctx.ddns_domains {
-                ctx.dns.update_ddns(domain, v4, ddns_v6, true).await?;
-                if let Some(ip4) = v4 { ctx.dns.wait_ip(domain, IpAddr::V4(ip4)).await?; }
-                if let Some(ip6) = ddns_v6 { ctx.dns.wait_ip(domain, IpAddr::V6(ip6)).await?; }
+    let res = {
+        let work = async {
+            if v4.is_some() {
+                borrowed = ctx
+                    .net
+                    .borrow_tcp(80, bound_port, EPHEMERAL_PORT_LEASE_SECS)
+                    .await?;
             }
-        }
-        op(bound_port, Arc::clone(&tokens)).await
-    }.await;
+            if ctx.dns.is_configured() {
+                let ddns_v6 = sync_v6.then_some(v6).flatten();
+                ctx.dns
+                    .sync_domains(&ctx.ddns_domains, v4, ddns_v6, true)
+                    .await?;
+                for domain in &ctx.ddns_domains {
+                    if let Some(ip4) = v4 {
+                        ctx.dns.wait_ip(domain, IpAddr::V4(ip4)).await?;
+                    }
+                    if let Some(ip6) = ddns_v6 {
+                        ctx.dns.wait_ip(domain, IpAddr::V6(ip6)).await?;
+                    }
+                }
+            }
+            op(bound_port, Arc::clone(&tokens)).await
+        };
+        tokio::select! { biased; _ = ctx.cancel.cancelled() => Err(anyhow!("HTTP-01 challenge cancelled")), r = work => r }
+    };
 
     stop.cancel();
-    for srv in srvs { let _ = srv.await; }
+    for srv in srvs {
+        let _ = srv.await;
+    }
     if let Some(b) = borrowed {
-        let _ = ctx.net.release_borrowed_port(b).await;
-        ctx.bus.emit(WorkerId::Acme, EventLevel::Info, "cert", "ephemeral HTTP-01 port 80 released");
+        b.release().await;
     }
     res
 }
 
-async fn issue_http01(order: &mut instant_acme::Order, local_port: u16, ctx: &SolverContext) -> Result<IssuedCert> {
-    run_http01_standalone(local_port, ctx, |_, tokens| async move {
-        let mut auths = order.authorizations();
-        while let Some(auth) = auths.next().await {
-            let mut auth = auth?;
-            if auth.status == AuthorizationStatus::Valid { continue; }
-            let mut ch = auth.challenge(ChallengeType::Http01).ok_or_else(|| anyhow!("no http-01 challenge"))?;
-            tokens.write().unwrap().insert(ch.token.clone(), ch.key_authorization().as_str().to_string());
-            ch.set_ready().await?;
-        }
+async fn issue_http01(
+    order: &mut instant_acme::Order,
+    local_port: u16,
+    ctx: &ChallengeContext,
+) -> Result<IssuedCert> {
+    run_http01_standalone(local_port, ctx, async |_, tokens| {
+        for_each_pending_challenge(order, ChallengeType::Http01, true, |ch| {
+            tokens.write().unwrap().insert(
+                ch.token.clone(),
+                ch.key_authorization().as_str().to_string(),
+            );
+        })
+        .await?;
         finalize(order).await
-    }).await
-}
-
-pub fn acme_retry_policy() -> RetryPolicy {
-    RetryPolicy::new().initial_delay(Duration::from_secs(1)).backoff(1.25).timeout(Duration::from_secs(90))
+    })
+    .await
 }
 
 async fn finalize(order: &mut instant_acme::Order) -> Result<IssuedCert> {
-    let policy = acme_retry_policy();
+    let policy = RetryPolicy::new()
+        .initial_delay(Duration::from_secs(1))
+        .backoff(1.25)
+        .timeout(Duration::from_secs(90));
     let status = order.poll_ready(&policy).await?;
     if status != OrderStatus::Ready {
         let mut details = Vec::new();
@@ -435,14 +545,16 @@ async fn finalize(order: &mut instant_acme::Order) -> Result<IssuedCert> {
         while let Some(Ok(mut auth)) = auths.next().await {
             if let Ok(state) = auth.refresh().await {
                 let id = state.identifier().to_string();
-                for ch in &state.challenges {
-                    if let Some(err) = &ch.error {
-                        details.push(format!("{id} ({:?}): {err}", ch.r#type));
-                    }
-                }
+                details.extend(state.challenges.iter().filter_map(|c| {
+                    c.error
+                        .as_ref()
+                        .map(|e| format!("{id} ({:?}): {e}", c.r#type))
+                }));
             }
         }
-        if details.is_empty() { bail!("ACME order status {status:?}"); }
+        if details.is_empty() {
+            bail!("ACME order status {status:?}");
+        }
         bail!("ACME order status {status:?}: {}", details.join("; "));
     }
     let key_pem = order.finalize().await?;
@@ -451,8 +563,7 @@ async fn finalize(order: &mut instant_acme::Order) -> Result<IssuedCert> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CertEvent {
-    pub version: u64,
+pub struct CertRenewalResult {
     pub days_left: i64,
     pub renewed: bool,
 }
@@ -460,110 +571,183 @@ pub struct CertEvent {
 /// Worker 3: ACME cert issuance, atomic persistence, ArcSwap hot-reload & renewal loop.
 pub struct AcmeWorker {
     cfg: Config,
-    backend: Arc<dyn AcmeBackend>,
-    ctx: SolverContext,
+    backend: Arc<dyn AcmeClient>,
+    ctx: ChallengeContext,
     resolver: Arc<DynamicCertResolver>,
-    cert_tx: watch::Sender<CertEvent>,
-    state: Mutex<(u64, bool)>, // (version, needs_bg_renew)
+    needs_bg_renew: Mutex<bool>,
 }
 
 impl AcmeWorker {
-    pub fn new(cfg: Config, backend: Arc<dyn AcmeBackend>, dns: Arc<DnsWorker>, net: Arc<NetworkWorker>, bus: EventBus) -> Self {
-        let ctx = SolverContext { ddns_domains: cfg.ddns_domains(), dns, net, bus };
+    pub fn new(
+        cfg: Config,
+        backend: Arc<dyn AcmeClient>,
+        dns: Arc<DnsWorker>,
+        net: Arc<NetworkWorker>,
+        bus: EventBus,
+        cancel: CancellationToken,
+    ) -> Self {
+        let ctx = ChallengeContext {
+            ddns_domains: cfg.ddns_domains(),
+            dns,
+            net,
+            bus,
+            cancel,
+        };
         Self {
             cfg,
             backend,
             ctx,
             resolver: Arc::new(DynamicCertResolver::default()),
-            cert_tx: watch::channel(CertEvent::default()).0,
-            state: Mutex::new((0, false)),
+            needs_bg_renew: Mutex::new(false),
         }
     }
 
-    pub fn resolver(&self) -> Arc<DynamicCertResolver> { Arc::clone(&self.resolver) }
-    pub fn subscribe_cert(&self) -> watch::Receiver<CertEvent> { self.cert_tx.subscribe() }
-    pub fn cert_days_left(&self) -> Option<i64> {
-        let ev = self.cert_tx.borrow();
-        (ev.version > 0).then_some(ev.days_left)
+    pub fn resolver(&self) -> Arc<DynamicCertResolver> {
+        Arc::clone(&self.resolver)
     }
 
     fn load_valid_disk_cert(&self, min_days: i64) -> Option<CertInfo> {
         let cert_pem = std::fs::read_to_string(&self.cfg.acme.cert_path).ok()?;
         let key_pem = std::fs::read_to_string(&self.cfg.acme.key_path).ok()?;
-        let info = inspect_cert(&cert_pem).ok()?;
-        if info.days_left <= min_days || !info.covers_domains(&self.cfg.domains) || !info.matches_staging(self.cfg.acme.staging) {
+        let (info, ck) = match DynamicCertResolver::parse_cert_and_key(&cert_pem, &key_pem) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(error = %e, "existing cert/key failed TLS validation; will re-issue");
+                return None;
+            }
+        };
+        if info.days_left <= min_days
+            || !info.covers_domains(&self.cfg.domains)
+            || !info.matches_staging(self.cfg.acme.staging)
+        {
             return None;
         }
-        if let Err(e) = self.resolver.load_pem(&cert_pem, &key_pem) {
-            tracing::warn!(error = %e, "existing cert/key failed TLS validation; will re-issue");
-            return None;
-        }
+        self.resolver.current.store(Arc::new(Some(ck)));
         Some(info)
     }
 
-    pub async fn ensure_cert(&self, force: bool) -> Result<CertEvent> {
-        let mut st = self.state.lock().await;
-        if !force && let Some(info) = self.load_valid_disk_cert(0) {
-            st.0 += 1;
-            st.1 = info.days_left <= self.cfg.acme.renew_before_days as i64;
-            let ev = CertEvent { version: st.0, days_left: info.days_left, renewed: false };
-            let _ = self.cert_tx.send(ev.clone());
-            self.ctx.bus.set_cert_days_left(Some(info.days_left));
-            self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Ready, format!("loaded cert ({}d left)", info.days_left), None, None);
-            return Ok(ev);
-        }
-        self.issue_locked(&mut st, force).await
+    pub async fn ensure_cert(&self, force: bool) -> Result<CertRenewalResult> {
+        self.load_or_issue(0, force, "loaded cert").await
+    }
+    pub async fn renew(&self, force: bool) -> Result<CertRenewalResult> {
+        self.load_or_issue(
+            self.cfg.acme.renew_before_days as i64,
+            force,
+            "cert still fresh",
+        )
+        .await
     }
 
-    /// Explicit or scheduled renewal: re-issues if `force` is true or disk cert is missing/invalid/expiring.
-    pub async fn renew(&self, force: bool) -> Result<CertEvent> {
-        let mut st = self.state.lock().await;
-        if !force && let Some(info) = self.load_valid_disk_cert(self.cfg.acme.renew_before_days as i64) {
-            st.1 = false;
-            let ev = CertEvent { version: st.0, days_left: info.days_left, renewed: false };
+    async fn load_or_issue(
+        &self,
+        min_days: i64,
+        force: bool,
+        label: &str,
+    ) -> Result<CertRenewalResult> {
+        let mut needs_bg = self.needs_bg_renew.lock().await;
+        if !force && let Some(info) = self.load_valid_disk_cert(min_days) {
+            *needs_bg = info.days_left <= self.cfg.acme.renew_before_days as i64;
             self.ctx.bus.set_cert_days_left(Some(info.days_left));
-            self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Ready, format!("cert still fresh ({}d left)", info.days_left), None, None);
-            return Ok(ev);
+            self.ctx.bus.update_task(
+                WorkerId::Acme,
+                TaskStatus::Ready,
+                format!("{label} ({}d left)", info.days_left),
+                None,
+            );
+            return Ok(CertRenewalResult {
+                days_left: info.days_left,
+                renewed: false,
+            });
         }
-        self.issue_locked(&mut st, true).await
-    }
-
-    async fn issue_locked(&self, st: &mut (u64, bool), renewed: bool) -> Result<CertEvent> {
-        self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Running, format!("issuing via {:?}", self.cfg.challenge), None, None);
-        let issued = self.backend
+        self.ctx.bus.update_task(
+            WorkerId::Acme,
+            TaskStatus::Running,
+            format!("issuing via {:?}", self.cfg.challenge),
+            None,
+        );
+        let issued = self
+            .backend
             .issue(&self.cfg.domains, &self.cfg.challenge, &self.ctx)
             .await
-            .inspect_err(|e| self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Error, "cert issue failed", None, Some(e.to_string())))?;
-        let days = cert_days_left(&issued.cert_pem)?;
+            .inspect_err(|e| {
+                self.ctx.bus.update_task(
+                    WorkerId::Acme,
+                    TaskStatus::Error,
+                    "cert issue failed",
+                    Some(e.to_string()),
+                )
+            })?;
+        let (info, ck) =
+            DynamicCertResolver::parse_cert_and_key(&issued.cert_pem, &issued.key_pem)?;
         write_atomic(&self.cfg.acme.key_path, issued.key_pem.as_bytes(), true)?;
         write_atomic(&self.cfg.acme.cert_path, issued.cert_pem.as_bytes(), false)?;
-        self.resolver.load_pem(&issued.cert_pem, &issued.key_pem)?;
-        st.0 += 1;
-        st.1 = false;
-        let ev = CertEvent { version: st.0, days_left: days, renewed };
-        let _ = self.cert_tx.send(ev.clone());
-        self.ctx.bus.set_cert_days_left(Some(days));
-        let next = Some(now_ms() + (self.cfg.timing.acme_check_secs as i64) * 1000);
-        self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Ready, format!("cert active ({days}d left)"), next, None);
-        Ok(ev)
+        self.resolver.current.store(Arc::new(Some(ck)));
+        *needs_bg = false;
+        self.ctx.bus.set_cert_days_left(Some(info.days_left));
+        self.ctx.bus.update_task(
+            WorkerId::Acme,
+            TaskStatus::Ready,
+            format!("cert active ({}d left)", info.days_left),
+            None,
+        );
+        Ok(CertRenewalResult {
+            days_left: info.days_left,
+            renewed: true,
+        })
+    }
+
+    pub async fn run_reload_hook(&self) -> Result<()> {
+        let Some(cmd) = &self.cfg.reload_hook else {
+            return Ok(());
+        };
+        self.ctx.bus.emit(
+            WorkerId::Acme,
+            EventLevel::Info,
+            "reload",
+            "running reload_hook",
+        );
+        let mut child = Command::new("sh");
+        child
+            .args(["-c", cmd])
+            .env("CERTPILOT_CERT_PATH", &self.cfg.acme.cert_path)
+            .env("CERTPILOT_KEY_PATH", &self.cfg.acme.key_path)
+            .kill_on_drop(true);
+        let st = tokio::time::timeout(self.cfg.timing.hook_timeout(), child.status())
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "reload_hook timed out after {:?}: {cmd}",
+                    self.cfg.timing.hook_timeout()
+                )
+            })?
+            .with_context(|| format!("spawn reload_hook: {cmd}"))?;
+        ensure!(st.success(), "reload_hook failed ({st}): {cmd}");
+        Ok(())
     }
 
     pub async fn run_loop(self: Arc<Self>, cancel: CancellationToken) {
         let iv = Duration::from_secs(self.cfg.timing.acme_check_secs.max(1));
-        let delay = if self.state.lock().await.1 { Duration::from_secs(10) } else { iv.min(Duration::from_secs(300)) };
+        let delay = if *self.needs_bg_renew.lock().await {
+            Duration::from_secs(10)
+        } else {
+            iv
+        };
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + delay, iv);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    if let Err(e) = self.renew(false).await {
-                        let next = Some(now_ms() + (iv.as_secs() as i64) * 1000);
-                        self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Degraded, "renewal failed", next, Some(e.to_string()));
-                    }
+                _ = tick.tick() => match self.renew(false).await {
+                    Ok(ev) if ev.renewed => if let Err(e) = self.run_reload_hook().await {
+                        self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Degraded, "reload_hook failed", Some(e.to_string()));
+                    },
+                    Ok(_) => {}
+                    Err(e) => self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Degraded, "renewal failed", Some(e.to_string())),
                 }
             }
         }
-        self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Idle, "stopped", None, None);
+        self.ctx
+            .bus
+            .update_task(WorkerId::Acme, TaskStatus::Idle, "stopped", None);
     }
 }

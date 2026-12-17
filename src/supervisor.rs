@@ -1,65 +1,48 @@
 use std::sync::Arc;
 
-use anyhow::Result;
-use rustls::ServerConfig;
-use tokio::sync::mpsc;
+use anyhow::{Result, bail};
+use arc_swap::ArcSwapOption;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::{ChallengeMode, Config};
-use crate::state::{CheckReport, EventBus, EventLevel, TaskStatus, WorkerId};
-use crate::workers::acme::{AcmeBackend, AcmeWorker, CertEvent, DynamicCertResolver, LiveAcmeBackend};
-use crate::workers::deploy::DeployWorker;
-use crate::workers::dns::{DnsBackend, DnsWorker, LiveDnsBackend, NoopDnsBackend};
+use crate::state::{EventBus, EventLevel, NetworkReport, TaskStatus, WorkerId};
+use crate::workers::acme::{
+    AcmeClient, AcmeWorker, CertRenewalResult, DynamicCertResolver, LetsEncryptClient,
+};
+use crate::workers::dns::{DnsClient, DnsProviderClient, DnsWorker};
 use crate::workers::network::{
-    EgressProber, IpChangeEvent, NetworkWorker, PortMapper, RealEgressProber, default_port_mapper,
+    DefaultIpProber, NetworkWorker, PortMapper, PublicIpProber, default_port_mapper,
 };
 
-pub struct SupervisorDeps {
+pub struct ServiceBackends {
     pub mapper: Arc<dyn PortMapper>,
-    pub prober: Arc<dyn EgressProber>,
-    pub dns: Arc<dyn DnsBackend>,
-    pub acme: Arc<dyn AcmeBackend>,
+    pub prober: Arc<dyn PublicIpProber>,
+    pub dns: Option<Arc<dyn DnsClient>>,
+    pub acme: Arc<dyn AcmeClient>,
 }
 
-impl SupervisorDeps {
+impl ServiceBackends {
     pub fn live(cfg: &Config) -> Result<Self> {
-        let dns: Arc<dyn DnsBackend> = match &cfg.dns {
-            Some(d) => Arc::new(LiveDnsBackend::from_config(d)?),
-            None => Arc::new(NoopDnsBackend::new()),
-        };
+        let dns = cfg
+            .dns
+            .as_ref()
+            .map(|d| {
+                Ok::<_, anyhow::Error>(
+                    Arc::new(DnsProviderClient::from_config(d)?) as Arc<dyn DnsClient>
+                )
+            })
+            .transpose()?;
         Ok(Self {
             mapper: Arc::new(default_port_mapper(cfg.timing.op_timeout())),
-            prober: Arc::new(RealEgressProber::new()?),
+            prober: Arc::new(DefaultIpProber::new()?),
             dns,
-            acme: Arc::new(LiveAcmeBackend::new(cfg.acme.clone())),
+            acme: Arc::new(LetsEncryptClient::new(cfg.acme.clone())),
         })
     }
 }
 
-pub struct PreparedExpose {
-    cfg: Config,
-    bus: EventBus,
-    net: Arc<NetworkWorker>,
-    dns: Arc<DnsWorker>,
-    acme: Arc<AcmeWorker>,
-    initial_check: CheckReport,
-}
-
-impl PreparedExpose {
-    pub fn tls_config(&self) -> Result<Arc<ServerConfig>> { self.acme.resolver().server_config() }
-    pub fn tls13_config(&self, alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>> {
-        self.acme.resolver().server_config_tls13(alpn_protocols)
-    }
-    pub fn quic_tls_config(&self) -> Result<Arc<ServerConfig>> { self.tls13_config(vec![b"h3".to_vec()]) }
-    pub fn resolver(&self) -> Arc<DynamicCertResolver> { self.acme.resolver() }
-    pub fn bus(&self) -> EventBus { self.bus.clone() }
-    pub async fn expose(self, local_port: u16) -> Result<RunningGuard> {
-        finish_expose(self.cfg, self.bus, self.net, self.dns, self.acme, None, self.initial_check, local_port).await
-    }
-}
-
-pub struct RunningGuard {
+pub struct RunningService {
     bus: EventBus,
     cancel: CancellationToken,
     tracker: TaskTracker,
@@ -67,236 +50,298 @@ pub struct RunningGuard {
     acme: Arc<AcmeWorker>,
 }
 
-impl RunningGuard {
-    pub fn bus(&self) -> EventBus { self.bus.clone() }
-    pub fn tls_config(&self) -> Result<Arc<ServerConfig>> { self.acme.resolver().server_config() }
-    pub fn tls13_config(&self, alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<ServerConfig>> {
-        self.acme.resolver().server_config_tls13(alpn_protocols)
+impl RunningService {
+    pub fn bus(&self) -> EventBus {
+        self.bus.clone()
     }
-    pub fn quic_tls_config(&self) -> Result<Arc<ServerConfig>> { self.tls13_config(vec![b"h3".to_vec()]) }
-    pub fn network(&self) -> Arc<NetworkWorker> { Arc::clone(&self.net) }
-    pub async fn check_now(&self) -> CheckReport { self.net.check_now().await }
-    pub async fn renew_now(&self, force: bool) -> Result<()> { self.acme.renew(force).await?; Ok(()) }
+    pub fn resolver(&self) -> Arc<DynamicCertResolver> {
+        self.acme.resolver()
+    }
+    pub fn network(&self) -> Arc<NetworkWorker> {
+        Arc::clone(&self.net)
+    }
+    pub async fn check_now(&self) -> NetworkReport {
+        self.net.check_now().await
+    }
 
     pub async fn shutdown(self) {
         self.bus.set_stage("shutting_down");
         self.cancel.cancel();
         self.tracker.close();
         self.tracker.wait().await;
-        self.bus.update_task(WorkerId::Supervisor, TaskStatus::Idle, "shutdown complete", None, None);
+        self.bus.update_task(
+            WorkerId::Supervisor,
+            TaskStatus::Idle,
+            "shutdown complete",
+            None,
+        );
     }
 }
 
-pub struct AutoExpose;
+impl Drop for RunningService {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.tracker.close();
+    }
+}
 
-impl AutoExpose {
-    pub async fn prepare(cfg: Config) -> Result<PreparedExpose> {
-        let deps = SupervisorDeps::live(&cfg)?;
-        Self::prepare_with_deps(cfg, deps, EventBus::new()).await
+pub struct CertPilot;
+
+impl CertPilot {
+    pub async fn start(cfg: Config) -> Result<RunningService> {
+        let deps = ServiceBackends::live(&cfg)?;
+        Self::start_with_backends(cfg, deps, EventBus::new(), CancellationToken::new()).await
     }
 
-    pub async fn prepare_with_deps(cfg: Config, deps: SupervisorDeps, bus: EventBus) -> Result<PreparedExpose> {
+    pub async fn start_with_backends(
+        mut cfg: Config,
+        deps: ServiceBackends,
+        bus: EventBus,
+        cancel: CancellationToken,
+    ) -> Result<RunningService> {
+        cfg.normalize();
         cfg.validate()?;
-        let (net, dns, acme, initial_check) = boot_gates(&cfg, deps, &bus).await?;
-        Ok(PreparedExpose { cfg, bus, net, dns, acme, initial_check })
+        Self::start_validated(cfg, deps, bus, cancel).await
     }
 
-    pub async fn start_daemon(cfg: Config) -> Result<RunningGuard> {
-        let deps = SupervisorDeps::live(&cfg)?;
-        Self::start_daemon_with_deps(cfg, deps, EventBus::new()).await
+    async fn start_validated(
+        cfg: Config,
+        deps: ServiceBackends,
+        bus: EventBus,
+        cancel: CancellationToken,
+    ) -> Result<RunningService> {
+        bus.update_task(
+            WorkerId::Supervisor,
+            TaskStatus::Running,
+            "bootstrapping workers",
+            None,
+        );
+        let (net, dns, acme) = build_workers(&cfg, deps, &bus, &cancel);
+
+        let (initial_check, cert_ev) = match cfg.challenge {
+            ChallengeMode::Dns01 => {
+                bus.set_stage("gate_network_and_cert");
+                let (check, cert_res) = tokio::join!(net.check_now(), acme.ensure_cert(false));
+                let ev = cert_res.inspect_err(|e| {
+                    bus.update_task(
+                        WorkerId::Supervisor,
+                        TaskStatus::Error,
+                        "cert gate failed",
+                        Some(e.to_string()),
+                    )
+                })?;
+                (check, ev)
+            }
+            ChallengeMode::Http01Standalone { .. } => {
+                bus.set_stage("gate_http01_cert");
+                let ev = acme.ensure_cert(false).await.inspect_err(|e| {
+                    bus.update_task(
+                        WorkerId::Supervisor,
+                        TaskStatus::Error,
+                        "HTTP-01 cert gate failed",
+                        Some(e.to_string()),
+                    )
+                })?;
+                let check = match bus.snapshot().last_check {
+                    Some(c) => c,
+                    None => {
+                        bus.set_stage("gate_network");
+                        net.check_now().await
+                    }
+                };
+                (check, ev)
+            }
+        };
+
+        if cert_ev.renewed
+            && let Err(e) = acme.run_reload_hook().await
+        {
+            bus.update_task(
+                WorkerId::Acme,
+                TaskStatus::Degraded,
+                "reload_hook failed",
+                Some(e.to_string()),
+            );
+        }
+        if cancel.is_cancelled() {
+            bail!("startup cancelled");
+        }
+
+        bus.set_stage("gate_upnp");
+        net.map_business_port_best_effort().await;
+
+        bus.set_stage("gate_ddns");
+        let domains = cfg.ddns_domains();
+        if !dns.is_configured() {
+            bus.update_task(
+                WorkerId::Dns,
+                TaskStatus::Idle,
+                "disabled (no DNS key)",
+                None,
+            );
+        } else if let Some((v4, v6)) = initial_check.egress.ddns_targets() {
+            let ddns_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => { net.unmap_all().await; bail!("startup cancelled"); }
+                r = dns.sync_domains(&domains, v4, v6, false) => r,
+            };
+            if let Err(e) = ddns_res {
+                tracing::warn!(error = %e, "initial DDNS update failed; background loop will retry");
+            }
+        } else {
+            bus.emit(
+                WorkerId::Supervisor,
+                EventLevel::Warn,
+                "ip_check",
+                format!(
+                    "skipped DDNS ({:?}): {}",
+                    initial_check.egress.verdict,
+                    initial_check.egress.advice.join("; ")
+                ),
+            );
+        }
+        if cancel.is_cancelled() {
+            net.unmap_all().await;
+            bail!("startup cancelled");
+        }
+
+        bus.set_stage("running");
+        let tracker = TaskTracker::new();
+        let ip_rx = net.subscribe_ip();
+        tracker.spawn(Arc::clone(&net).run_loop(cancel.clone()));
+        tracker.spawn(Arc::clone(&dns).run_ddns_loop(domains.clone(), ip_rx, cancel.clone()));
+        tracker.spawn(Arc::clone(&acme).run_loop(cancel.clone()));
+
+        let host = domains.first().map(String::as_str).unwrap_or_default();
+        let live = if cfg.upnp.enabled && cfg.upnp.external_port != 443 {
+            format!("live: https://{host}:{}", cfg.upnp.external_port)
+        } else {
+            format!("live: https://{host}")
+        };
+        bus.update_task(WorkerId::Supervisor, TaskStatus::Ready, live, None);
+        Ok(RunningService {
+            bus,
+            cancel,
+            tracker,
+            net,
+            acme,
+        })
     }
 
-    pub async fn start_daemon_with_deps(cfg: Config, deps: SupervisorDeps, bus: EventBus) -> Result<RunningGuard> {
-        cfg.validate()?;
-        let (net, dns, acme, initial_check) = boot_gates(&cfg, deps, &bus).await?;
-        let deploy = DeployWorker::new(&cfg, bus.clone());
-        bus.set_stage("gate_deploy");
-        gate(&bus, "deploy gate failed", deploy.run_initial().await)?;
-        let local_port = cfg.upnp.local_port;
-        finish_expose(cfg, bus, net, dns, acme, Some(deploy), initial_check, local_port).await
+    pub async fn renew_once(cfg: Config, force: bool) -> Result<CertRenewalResult> {
+        let deps = ServiceBackends::live(&cfg)?;
+        Self::renew_once_with_backends(cfg, force, deps, EventBus::new()).await
     }
 
-    /// One-shot certificate renewal without touching business UPnP mappings, `deploy_hook`,
-    /// local port checks, or background daemon loops. Synchronously runs `reload_hook` if renewed.
-    pub async fn renew_once(cfg: Config, force: bool) -> Result<CertEvent> {
-        let deps = SupervisorDeps::live(&cfg)?;
-        Self::renew_once_with_deps(cfg, force, deps, EventBus::new()).await
-    }
-
-    pub async fn renew_once_with_deps(cfg: Config, force: bool, deps: SupervisorDeps, bus: EventBus) -> Result<CertEvent> {
+    pub async fn renew_once_with_backends(
+        mut cfg: Config,
+        force: bool,
+        deps: ServiceBackends,
+        bus: EventBus,
+    ) -> Result<CertRenewalResult> {
+        cfg.normalize();
         cfg.validate()?;
         bus.set_stage("renew_once");
-        let (_, _, acme) = build_workers(&cfg, deps, &bus);
-        let deploy = DeployWorker::new(&cfg, bus.clone());
+        let (_, _, acme) = build_workers(&cfg, deps, &bus, &CancellationToken::new());
         let ev = acme.renew(force).await?;
         if ev.renewed {
-            deploy.run_reload().await?;
+            acme.run_reload_hook().await?;
         }
         let msg = if ev.renewed {
             format!("renewed cert ({}d left)", ev.days_left)
         } else {
             format!("cert still fresh ({}d left); skipped", ev.days_left)
         };
-        bus.update_task(WorkerId::Supervisor, TaskStatus::Ready, msg, None, None);
+        bus.update_task(WorkerId::Supervisor, TaskStatus::Ready, msg, None);
         Ok(ev)
     }
 }
 
-fn build_workers(cfg: &Config, deps: SupervisorDeps, bus: &EventBus) -> (Arc<NetworkWorker>, Arc<DnsWorker>, Arc<AcmeWorker>) {
-    let net = Arc::new(NetworkWorker::new(cfg.upnp.clone(), cfg.timing.clone(), deps.mapper, deps.prober, bus.clone()));
+fn build_workers(
+    cfg: &Config,
+    deps: ServiceBackends,
+    bus: &EventBus,
+    cancel: &CancellationToken,
+) -> (Arc<NetworkWorker>, Arc<DnsWorker>, Arc<AcmeWorker>) {
+    let net = Arc::new(NetworkWorker::new(
+        cfg.upnp.clone(),
+        cfg.timing.clone(),
+        deps.mapper,
+        deps.prober,
+        bus.clone(),
+    ));
     let dns = Arc::new(DnsWorker::new(deps.dns, cfg.timing.clone(), bus.clone()));
-    let acme = Arc::new(AcmeWorker::new(cfg.clone(), deps.acme, Arc::clone(&dns), Arc::clone(&net), bus.clone()));
+    let acme = Arc::new(AcmeWorker::new(
+        cfg.clone(),
+        deps.acme,
+        Arc::clone(&dns),
+        Arc::clone(&net),
+        bus.clone(),
+        cancel.clone(),
+    ));
     (net, dns, acme)
 }
 
-fn gate<T>(bus: &EventBus, label: &str, res: Result<T>) -> Result<T> {
-    res.inspect_err(|e| bus.update_task(WorkerId::Supervisor, TaskStatus::Error, label, None, Some(e.to_string())))
-}
-
-async fn boot_gates(
-    cfg: &Config,
-    deps: SupervisorDeps,
-    bus: &EventBus,
-) -> Result<(Arc<NetworkWorker>, Arc<DnsWorker>, Arc<AcmeWorker>, CheckReport)> {
-    bus.update_task(WorkerId::Supervisor, TaskStatus::Running, "bootstrapping workers", None, None);
-    let (net, dns, acme) = build_workers(cfg, deps, bus);
-    let check = match cfg.challenge {
-        ChallengeMode::Dns01 => {
-            bus.set_stage("gate_network_and_cert");
-            let (check, cert_res) = tokio::join!(net.check_now(), acme.ensure_cert(false));
-            gate(bus, "cert gate failed", cert_res)?;
-            check
-        }
-        ChallengeMode::Http01Standalone { .. } => {
-            bus.set_stage("gate_http01_cert");
-            gate(bus, "HTTP-01 cert gate failed", acme.ensure_cert(false).await)?;
-            match net.last_check().await {
-                Some(c) => c,
-                None => {
-                    bus.set_stage("gate_network");
-                    net.check_now().await
-                }
-            }
-        }
-    };
-    Ok((net, dns, acme, check))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finish_expose(
-    cfg: Config,
-    bus: EventBus,
-    net: Arc<NetworkWorker>,
-    dns: Arc<DnsWorker>,
-    acme: Arc<AcmeWorker>,
-    deploy: Option<DeployWorker>,
-    initial_check: CheckReport,
-    local_port: u16,
-) -> Result<RunningGuard> {
-    net.set_local_port(local_port).await;
-    bus.set_stage("gate_upnp");
-    net.map_business_port_best_effort(cfg.upnp.external_port, local_port).await;
-
-    bus.set_stage("gate_ddns");
-    let domains = cfg.ddns_domains();
-    if !dns.is_configured() {
-        bus.update_task(WorkerId::Dns, TaskStatus::Idle, "disabled (no DNS key)", None, None);
-    } else if let Some((v4, v6)) = initial_check.egress.ddns_targets() {
-        for domain in &domains {
-            if let Err(e) = dns.update_ddns(domain, v4, v6, false).await {
-                tracing::warn!(domain, error = %e, "initial DDNS update failed; background loop will retry");
-            }
-        }
-    } else {
-        bus.emit(
-            WorkerId::Supervisor,
-            EventLevel::Warn,
-            "ip_check",
-            format!("skipped DDNS ({:?}): {}", initial_check.egress.verdict, initial_check.egress.advice.join("; ")),
-        );
-    }
-
-    bus.set_stage("running");
-    let cancel = CancellationToken::new();
-    let tracker = TaskTracker::new();
-    let (ip_tx, ip_rx) = mpsc::channel::<IpChangeEvent>(8);
-    net.attach_ip_sender(ip_tx.clone()).await;
-
-    tracker.spawn(Arc::clone(&net).run_loop(ip_tx, cancel.clone()));
-    tracker.spawn(Arc::clone(&dns).run_ddns_loop(domains, ip_rx, cancel.clone()));
-    tracker.spawn(Arc::clone(&acme).run_loop(cancel.clone()));
-    if let Some(dep) = deploy
-        && dep.has_reload_hook()
-    {
-        tracker.spawn(dep.run_reload_loop(acme.subscribe_cert(), cancel.clone()));
-    }
-
-    let live = if cfg.upnp.enabled && cfg.upnp.external_port != 443 {
-        format!("live: https://{}:{}", cfg.ddns_domain(), cfg.upnp.external_port)
-    } else {
-        format!("live: https://{}", cfg.ddns_domain())
-    };
-    bus.update_task(WorkerId::Supervisor, TaskStatus::Ready, live, None, None);
-    Ok(RunningGuard { bus, cancel, tracker, net, acme })
-}
-
-type DepsFactory = Arc<dyn Fn(&Config) -> Result<SupervisorDeps> + Send + Sync>;
-type NetworkHook = Arc<dyn Fn(Option<Arc<NetworkWorker>>) + Send + Sync>;
+type BackendsFactory = Box<dyn Fn(&Config) -> Result<ServiceBackends> + Send + Sync>;
 
 /// In-process lifecycle controller supporting cold-start (`awaiting_setup`) and zero-restart hot reload.
-pub struct SupervisorRuntime {
+pub struct HotReloadDaemon {
     bus: EventBus,
-    deps_factory: DepsFactory,
-    on_network: NetworkHook,
+    backends_factory: BackendsFactory,
+    current_net: Arc<ArcSwapOption<NetworkWorker>>,
+    root_cancel: CancellationToken,
     active: tokio::sync::Mutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
-impl SupervisorRuntime {
-    pub fn live(bus: EventBus, on_network: impl Fn(Option<Arc<NetworkWorker>>) + Send + Sync + 'static) -> Self {
-        Self::with_deps_factory(bus, SupervisorDeps::live, on_network)
+impl HotReloadDaemon {
+    pub fn live(bus: EventBus) -> Self {
+        Self::with_backends_factory(bus, ServiceBackends::live)
     }
 
-    pub fn with_deps_factory(
+    pub fn with_backends_factory(
         bus: EventBus,
-        factory: impl Fn(&Config) -> Result<SupervisorDeps> + Send + Sync + 'static,
-        on_network: impl Fn(Option<Arc<NetworkWorker>>) + Send + Sync + 'static,
+        factory: impl Fn(&Config) -> Result<ServiceBackends> + Send + Sync + 'static,
     ) -> Self {
         Self {
             bus,
-            deps_factory: Arc::new(factory),
-            on_network: Arc::new(on_network),
+            backends_factory: Box::new(factory),
+            current_net: Arc::new(ArcSwapOption::empty()),
+            root_cancel: CancellationToken::new(),
             active: tokio::sync::Mutex::new(None),
         }
     }
 
-    /// Stop any previous generation (revoking old UPnP mappings) and boot the new `Config` in-process.
-    pub async fn apply(&self, cfg: Config) -> Result<()> {
+    pub fn network(&self) -> Option<Arc<NetworkWorker>> {
+        self.current_net.load_full()
+    }
+
+    pub async fn apply(&self, mut cfg: Config) -> Result<()> {
+        cfg.normalize();
         cfg.validate()?;
-        let deps = (self.deps_factory)(&cfg)?;
+        self.apply_validated(cfg).await
+    }
+
+    pub(crate) async fn apply_validated(&self, cfg: Config) -> Result<()> {
+        let deps = (self.backends_factory)(&cfg)?;
         let mut slot = self.active.lock().await;
         if let Some((prev_stop, prev_task)) = slot.take() {
             prev_stop.cancel();
             let _ = prev_task.await;
         }
-        let stop = CancellationToken::new();
-        let stop_child = stop.clone();
-        let bus = self.bus.clone();
-        let on_network = Arc::clone(&self.on_network);
+        self.bus.reset("booting");
+        let stop = self.root_cancel.child_token();
+        let (stop_child, bus, current_net) = (
+            stop.clone(),
+            self.bus.clone(),
+            Arc::clone(&self.current_net),
+        );
         let task = tokio::spawn(async move {
-            let guard = tokio::select! {
-                biased;
-                _ = stop_child.cancelled() => return,
-                res = AutoExpose::start_daemon_with_deps(cfg, deps, bus.clone()) => match res {
-                    Ok(g) => g,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "runtime boot failed; control API remains online");
-                        return;
-                    }
-                }
-            };
-            on_network(Some(guard.network()));
+            let Ok(guard) = CertPilot::start_validated(cfg, deps, bus, stop_child.clone()).await.inspect_err(|e| {
+                if !stop_child.is_cancelled() { tracing::warn!(error = %e, "runtime boot failed; control API remains online"); }
+            }) else { return; };
+            current_net.store(Some(guard.network()));
             stop_child.cancelled().await;
-            on_network(None);
+            current_net.store(None);
             guard.shutdown().await;
         });
         *slot = Some((stop, task));
@@ -308,5 +353,11 @@ impl SupervisorRuntime {
             stop.cancel();
             let _ = task.await;
         }
+    }
+}
+
+impl Drop for HotReloadDaemon {
+    fn drop(&mut self) {
+        self.root_cancel.cancel();
     }
 }

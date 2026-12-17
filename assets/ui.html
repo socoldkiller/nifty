@@ -48,7 +48,7 @@
       <div class="g"><input id="hook" placeholder="Reload Hook（可选）" /></div>
       <div><select id="stg"><option value="false">Production</option><option value="true">Staging</option></select></div>
     </div>
-    <div class="row"><button class="s" onclick="verifyDns()">验权</button><button onclick="saveCfg()">保存配置</button><span id="msg" class="m"></span></div>
+    <div class="row"><button onclick="saveCfg()">保存配置</button><span id="msg" class="m"></span></div>
   </div>
   <div class="card">
     <b>3. Worker 任务状态 &amp; SSE 事件流</b>
@@ -63,7 +63,7 @@ function toggleHttp01(){ $('http01_box').style.display=$('mode').value==='http01
 async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}catch{return {ok:false,error:t||('HTTP '+r.status)};} }
 (async()=>{
   guides=await readJson(await fetch('/api/providers'));
-  $('prov').innerHTML=guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}</option>`).join('');
+  $('prov').innerHTML='<option value="">无 DNS（仅 HTTP-01）</option>'+guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}</option>`).join('');
   const c=await readJson(await fetch('/api/config'));
   existingCfg=!!c.exists;
   const cfg=c.config||{};
@@ -76,11 +76,13 @@ async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}ca
   if(cfg.dns?.provider){
     $('prov').value=cfg.dns.provider;
     if(existingCfg){ savedProvider=cfg.dns.provider; savedDns=cfg.dns; }
+  } else {
+    $('prov').value=cfg.challenge?.mode==='http01_standalone'?'':(guides[0]?.id||'');
   }
   renderProv(cfg.dns);
   if(cfg.upnp){ $('upnp_en').checked=cfg.upnp.enabled!==false; $('proto').value=cfg.upnp.protocol||'tcp'; $('ext').value=cfg.upnp.external_port??443; $('loc').value=cfg.upnp.local_port??443; }
   if(cfg.acme) $('stg').value=String(cfg.acme.staging===true);
-  if(cfg.deploy?.reload_hook) $('hook').value=cfg.deploy.reload_hook;
+  if(cfg.reload_hook) $('hook').value=cfg.reload_hook;
 
   const es=new EventSource('/api/events');
   es.onopen=()=>$('sse').textContent='SSE connected';
@@ -96,7 +98,9 @@ function appendLog(ev){
   logs.scrollTop=logs.scrollHeight;
 }
 function renderProv(prefill){
-  const g=guides.find(x=>x.id===$('prov').value)||guides[0]; if(!g) return;
+  const g=guides.find(x=>x.id===$('prov').value);
+  if(!g){ $('bang').style.display='none'; $('hints').style.display='none'; $('fields').innerHTML=''; return; }
+  $('bang').style.display=''; $('hints').style.display='';
   const src=prefill||(savedDns&&savedDns.provider===g.id?savedDns:null);
   const keepSecret=existingCfg&&savedProvider===g.id;
   $('bang').href=g.token_url; $('hints').innerHTML=g.hints.map(h=>'• '+esc(h)).join('<br>');
@@ -108,7 +112,7 @@ function renderProv(prefill){
   }).join('');
 }
 function dnsCfg(){
-  const g=guides.find(x=>x.id===$('prov').value)||guides[0];
+  const g=guides.find(x=>x.id===$('prov').value); if(!g) return null;
   const obj={provider:g.id};
   for(const f of g.fields){
     const val=($('f_'+f)?.value||'').trim();
@@ -129,26 +133,18 @@ async function detectNs(){
     }
   }
 }
-async function verifyDns(){
-  const d=$('domains').value.split(',')[0].trim()||'example.com';
-  const r=await fetch('/api/verify-dns',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({domain:d,dns:dnsCfg()})});
-  const j=await readJson(r);
-  $('msg').textContent=(j.ok?'✅ ':'❌ ')+(j.message||j.error||'请求失败');
-}
 async function saveCfg(){
   const rawHttpPort=$('http01_port').value.trim();
   const http01Port=rawHttpPort===''?0:+rawHttpPort;
   const isDns=$('mode').value==='dns01';
-  const rawDns=dnsCfg();
-  const hasAnySecret=Object.entries(rawDns).some(([k,v])=>/secret|token/.test(k)&&v);
-  const dns=(!isDns&&!hasAnySecret&&savedProvider!==rawDns.provider)?null:rawDns;
+  const dns=dnsCfg();
   const cfg={
     domains:$('domains').value.split(',').map(s=>s.trim()).filter(Boolean),
     challenge:isDns?{mode:'dns01'}:{mode:'http01_standalone',local_port:http01Port},
     dns,
     upnp:{enabled:$('upnp_en').checked,protocol:$('proto').value,external_port:+$('ext').value,local_port:+$('loc').value},
     acme:{staging:$('stg').value==='true'},
-    deploy:{reload_hook:$('hook').value.trim()||null},
+    reload_hook:$('hook').value.trim()||null,
   };
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
   const j=await readJson(r);
