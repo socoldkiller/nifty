@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use certpilot::api::{ApiState, bind_loopback, serve_listener};
 use certpilot::config::Config;
-use certpilot::state::EventBus;
+use certpilot::events::EventBus;
 use certpilot::supervisor::{CertPilot, HotReloadDaemon};
 use certpilot::workers::acme::read_cert_days_left;
 use certpilot::workers::network::run_one_shot_check;
@@ -43,7 +43,9 @@ enum Cmd {
 
 fn load_best_effort(path: &Path) -> Option<Config> {
     Config::load_unvalidated_if_exists(path).unwrap_or_else(|e| {
-        tracing::warn!(path = %path.display(), error = %e, "existing config unreadable; starting with defaults");
+        // TOML parser errors can include the original line with credentials.
+        let error = if e.is::<std::io::Error>() { format!("{e:#}") } else { e.to_string() };
+        tracing::warn!(path = %path.display(), %error, "existing config unreadable; starting with defaults");
         None
     })
 }
@@ -78,7 +80,15 @@ async fn main() -> Result<()> {
             serve_listener(listener, state, cancel).await?;
         }
         Cmd::Check => {
-            let cfg = load_best_effort(&cli.config).unwrap_or_default();
+            let cfg = if cli
+                .config
+                .try_exists()
+                .with_context(|| format!("check {}", cli.config.display()))?
+            {
+                Config::load(&cli.config)?
+            } else {
+                Config::default()
+            };
             let report = run_one_shot_check(&cfg).await?;
             println!(
                 "{}",

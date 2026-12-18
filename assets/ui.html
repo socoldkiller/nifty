@@ -49,6 +49,7 @@
       <div><select id="stg"><option value="false">Production</option><option value="true">Staging</option></select></div>
     </div>
     <div class="row"><button onclick="saveCfg()">保存配置</button><span id="msg" class="m"></span></div>
+    <div id="restart" class="hint" hidden>控制面监听地址已修改，重启后生效。启动参数 --bind 优先于配置文件。</div>
   </div>
   <div class="card">
     <b>3. Worker 任务状态 &amp; SSE 事件流</b>
@@ -66,6 +67,7 @@ async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}ca
   $('prov').innerHTML='<option value="">无 DNS（仅 HTTP-01）</option>'+guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}</option>`).join('');
   const c=await readJson(await fetch('/api/config'));
   existingCfg=!!c.exists;
+  $('restart').hidden=!c.restart_required;
   const cfg=c.config||{};
   if(existingCfg && cfg.domains) $('domains').value=cfg.domains.join(', ');
   if(cfg.challenge?.mode){
@@ -105,7 +107,7 @@ function renderProv(prefill){
   const keepSecret=existingCfg&&savedProvider===g.id;
   $('bang').href=g.token_url; $('hints').innerHTML=g.hints.map(h=>'• '+esc(h)).join('<br>');
   $('fields').innerHTML=g.fields.map(f=>{
-    const isSec=/secret|token/.test(f);
+    const isSec=['api_token','secret_key','key_secret'].includes(f);
     const val=(src&&src.provider===g.id&&!isSec&&src[f])?esc(src[f]):'';
     const ph=isSec&&keepSecret?`${f}（留空保持已存密钥）`:f;
     return `<div class="g"><input id="f_${f}" type="${isSec?'password':'text'}" value="${val}" placeholder="${esc(ph)}" /></div>`;
@@ -148,7 +150,11 @@ async function saveCfg(){
   };
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg)});
   const j=await readJson(r);
-  if(j.ok){ existingCfg=true; savedProvider=cfg.dns?.provider||null; savedDns=cfg.dns; $('msg').textContent='已保存 '+j.path+(j.applied?'（已热生效）':(j.restart_required?'（重启生效）':'')); }
+  if(j.ok){
+    existingCfg=true; savedProvider=cfg.dns?.provider||null; savedDns=cfg.dns;
+    $('restart').hidden=!j.restart_required;
+    $('msg').textContent='已保存 '+j.path+(j.applied?'，启动结果见下方任务状态':'');
+  }
   else $('msg').textContent='失败: '+(j.error||'请求失败');
 }
 async function runCheck(){
@@ -166,9 +172,10 @@ function drawChk(d){
     +(e.advice||[]).map(a=>`<div class="hint">${esc(a)}</div>`).join('');
 }
 function drawSnap(s){
-  $('stage').textContent='stage: '+s.stage;
+  $('stage').textContent=s.stage==='boot_failed'?'启动失败，请检查下方错误并重新保存':'stage: '+s.stage;
   $('cert').textContent='cert: '+(s.cert_days_left!=null?(s.cert_days_left+'d left'):'-');
   if(s.last_check) drawChk(s.last_check);
+  else $('chk').textContent='暂无检测结果';
   $('tasks').innerHTML=Object.values(s.tasks||{}).map(t=>`<div class="tbox"><b>${esc(t.worker)}</b> <span class="m">[${esc(t.status)}]</span><div class="m">${esc(t.summary)}</div>${t.last_error?`<div class="m" style="color:var(--w)">${esc(t.last_error)}</div>`:''}</div>`).join('');
 }
 </script>

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::{pending, ready};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,9 +47,9 @@ fn gen_test_cert_with(
 ) -> IssuedCert {
     let mut params = rcgen::CertificateParams::new(domains).expect("rcgen params");
     if let Some(days) = valid_days {
-        params.not_before = (std::time::SystemTime::now() - Duration::from_secs(3600)).into();
-        params.not_after =
-            (std::time::SystemTime::now() + Duration::from_secs(days * 86_400)).into();
+        let now = std::time::SystemTime::now();
+        params.not_before = (now - Duration::from_hours(1)).into();
+        params.not_after = (now + Duration::from_hours(days * 24)).into();
     }
     if let Some((org, cn)) = issuer_cn {
         let mut dn = rcgen::DistinguishedName::new();
@@ -90,6 +91,8 @@ struct MockPortMapper {
     fail_after: Option<AtomicUsize>,
     reject_overwrite: bool,
     lie_port: Option<u16>,
+    stall_http_verify: AtomicBool,
+    resume_http_verify: tokio::sync::Notify,
 }
 
 impl MockPortMapper {
@@ -105,6 +108,8 @@ impl MockPortMapper {
             fail_after: None,
             reject_overwrite: false,
             lie_port: None,
+            stall_http_verify: AtomicBool::new(false),
+            resume_http_verify: tokio::sync::Notify::new(),
         }
     }
 }
@@ -116,7 +121,7 @@ impl PortMapper for MockPortMapper {
         } else {
             GatewayInfo::default()
         };
-        Box::pin(async move { gw })
+        Box::pin(ready(gw))
     }
 
     fn add_port(
@@ -129,30 +134,26 @@ impl PortMapper for MockPortMapper {
     ) -> BoxFuture<'_, Result<()>> {
         if !self.available.load(Ordering::SeqCst) {
             let tag = self.tag;
-            return Box::pin(async move { Err(anyhow!("{tag} unavailable")) });
+            return Box::pin(ready(Err(anyhow!("{tag} unavailable"))));
         }
         if proto == IpProtocol::Udp && self.fail_udp.load(Ordering::SeqCst) {
             let tag = self.tag;
-            return Box::pin(
-                async move { Err(anyhow!("{tag} UDP unavailable for port {ext_port}")) },
-            );
+            return Box::pin(ready(Err(anyhow!(
+                "{tag} UDP unavailable for port {ext_port}"
+            ))));
         }
         if let Some(left) = &self.fail_after {
             if left.load(Ordering::SeqCst) == 0 {
-                return Box::pin(async move {
-                    Err(anyhow!("UPnP gateway not found for {proto} {ext_port}"))
-                });
+                return Box::pin(ready(Err(anyhow!(
+                    "UPnP gateway not found for {proto} {ext_port}"
+                ))));
             }
             left.fetch_sub(1, Ordering::SeqCst);
         }
         let key = (proto, ext_port);
         let mut table = self.table.lock().unwrap();
         if self.reject_overwrite && table.contains_key(&key) {
-            return Box::pin(async move {
-                Err(anyhow!(
-                    "UPnP 718 ConflictInMappingEntry on {proto} {ext_port}"
-                ))
-            });
+            return Box::pin(ready(Err(igd_next::AddPortError::PortInUse.into())));
         }
         table.insert(
             key,
@@ -173,7 +174,7 @@ impl PortMapper for MockPortMapper {
             .lock()
             .unwrap()
             .push((proto, ext_port, local_addr));
-        Box::pin(async { Ok(()) })
+        Box::pin(ready(Ok(())))
     }
 
     fn remove_port(&self, proto: IpProtocol, ext_port: u16) -> BoxFuture<'_, Result<()>> {
@@ -183,7 +184,7 @@ impl PortMapper for MockPortMapper {
             IpProtocol::Udp => format!("{}_remove_udp:{ext_port}", self.tag),
         };
         self.log.lock().unwrap().push(op);
-        Box::pin(async { Ok(()) })
+        Box::pin(ready(Ok(())))
     }
 
     fn find_port_mapping(
@@ -192,7 +193,17 @@ impl PortMapper for MockPortMapper {
         ext_port: u16,
     ) -> BoxFuture<'_, Option<RouterPortRule>> {
         let entry = self.table.lock().unwrap().get(&(proto, ext_port)).cloned();
-        Box::pin(async move { entry })
+        if entry
+            .as_ref()
+            .is_some_and(|r| r.description.ends_with("-http01"))
+            && self.stall_http_verify.swap(false, Ordering::SeqCst)
+        {
+            return Box::pin(async move {
+                self.resume_http_verify.notified().await;
+                entry
+            });
+        }
+        Box::pin(ready(entry))
     }
 }
 
@@ -207,11 +218,15 @@ impl MockProber {
 impl PublicIpProber for MockProber {
     fn probe(&self, _: Duration) -> BoxFuture<'_, IpProbeSamples> {
         let s = self.0.lock().unwrap().clone();
-        Box::pin(async move { s })
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            s
+        })
     }
 }
 
 struct MockDns {
+    stall_remove: AtomicBool,
     log: Arc<Mutex<Vec<String>>>,
     txt: Arc<Mutex<HashMap<String, Vec<String>>>>,
     ips: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
@@ -221,12 +236,13 @@ struct MockDns {
     fail_times: usize,
     fail_flag: Arc<AtomicBool>,
     fail_domain: Option<String>,
-    fail_msg: &'static str,
+    failure: fn() -> anyhow::Error,
 }
 
 impl MockDns {
     fn new(log: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
+            stall_remove: AtomicBool::new(false),
             log,
             txt: Arc::default(),
             ips: Arc::default(),
@@ -236,7 +252,7 @@ impl MockDns {
             fail_times: 0,
             fail_flag: Arc::new(AtomicBool::new(false)),
             fail_domain: None,
-            fail_msg: "simulated DDNS API failure",
+            failure: || anyhow!("simulated DDNS API failure"),
         }
     }
 }
@@ -255,8 +271,8 @@ impl DnsClient for MockDns {
             || n < self.fail_times
             || self.fail_domain.as_deref() == Some(name.as_str())
         {
-            let msg = self.fail_msg;
-            return Box::pin(async move { Err(anyhow!(msg)) });
+            let error = (self.failure)();
+            return Box::pin(ready(Err(error)));
         }
         self.log
             .lock()
@@ -272,7 +288,7 @@ impl DnsClient for MockDns {
                 _ => {}
             }
         }
-        Box::pin(async { Ok(()) })
+        Box::pin(ready(Ok(())))
     }
 
     fn add_to_rrset(
@@ -292,7 +308,7 @@ impl DnsClient for MockDns {
                 entry.push(v);
             }
         }
-        Box::pin(async { Ok(()) })
+        Box::pin(ready(Ok(())))
     }
 
     fn remove_from_rrset(
@@ -306,6 +322,9 @@ impl DnsClient for MockDns {
             .lock()
             .unwrap()
             .push(format!("dns_remove_txt:{name}"));
+        if self.stall_remove.swap(false, Ordering::SeqCst) {
+            return Box::pin(pending());
+        }
         if let Some(entry) = self.txt.lock().unwrap().get_mut(&name) {
             for rec in records {
                 if let DnsRecord::TXT(v) = rec {
@@ -313,7 +332,7 @@ impl DnsClient for MockDns {
                 }
             }
         }
-        Box::pin(async { Ok(()) })
+        Box::pin(ready(Ok(())))
     }
 
     fn lookup_txt(&self, fqdn: String) -> BoxFuture<'_, Result<Vec<String>>> {
@@ -324,7 +343,7 @@ impl DnsClient for MockDns {
             .get(&fqdn)
             .cloned()
             .unwrap_or_default();
-        Box::pin(async move { Ok(vals) })
+        Box::pin(ready(Ok(vals)))
     }
 
     fn lookup_ips(&self, fqdn: String) -> BoxFuture<'_, Result<Vec<IpAddr>>> {
@@ -335,7 +354,7 @@ impl DnsClient for MockDns {
             .get(&fqdn)
             .cloned()
             .unwrap_or_default();
-        Box::pin(async move { Ok(vals) })
+        Box::pin(ready(Ok(vals)))
     }
 
     fn min_ttl(&self) -> u32 {
@@ -468,6 +487,44 @@ fn test_config(dir: &tempfile::TempDir, local_port: u16, challenge: ChallengeMod
 }
 
 #[test]
+fn ddns_public_ipv4_boundaries() {
+    for address in [
+        "0.0.0.0",
+        "0.1.2.3",
+        "0.255.255.255",
+        "10.0.0.1",
+        "100.64.0.0",
+        "100.127.255.255",
+        "127.0.0.1",
+        "169.254.1.1",
+        "192.0.0.9",
+        "192.0.0.10",
+        "192.0.2.1",
+        "198.18.0.0",
+        "198.18.0.1",
+        "198.19.255.254",
+        "198.19.255.255",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "239.255.255.255",
+        "240.0.0.1",
+        "255.255.255.255",
+    ] {
+        assert!(!is_public_v4(address.parse().unwrap()), "{address}");
+    }
+    for address in [
+        "100.63.255.255",
+        "100.128.0.0",
+        "192.0.1.1",
+        "198.17.255.255",
+        "198.20.0.0",
+    ] {
+        assert!(is_public_v4(address.parse().unwrap()), "{address}");
+    }
+}
+
+#[test]
 fn egress_cross_check_home_broadband_and_fake_ip_cases() {
     let (pub_ip, proxy_ip, other_ip, cgnat_ip) = (
         Ipv4Addr::new(203, 10, 20, 30),
@@ -480,14 +537,6 @@ fn egress_cross_check_home_broadband_and_fake_ip_cases() {
             && !is_public_v4(cgnat_ip)
             && !is_public_v4(Ipv4Addr::new(192, 168, 1, 2))
     );
-    for ip in [
-        Ipv4Addr::new(198, 18, 0, 1),
-        Ipv4Addr::new(198, 19, 255, 254),
-        Ipv4Addr::new(0, 1, 2, 3),
-        Ipv4Addr::new(240, 0, 0, 1),
-    ] {
-        assert!(!is_public_v4(ip));
-    }
     assert!(
         !is_public_v6("::ffff:203.10.20.30".parse().unwrap())
             && is_public_v6("240e:3b0::1".parse().unwrap())
@@ -576,10 +625,11 @@ async fn dns01_startup_sequence_cleanup_and_graceful_shutdown() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let (deps, dns) = live_deps(Ipv4Addr::new(120, 20, 30, 40), Arc::clone(&log));
 
+    let (tx, mut events) = tokio::sync::mpsc::channel(128);
     let guard = CertPilot::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps,
-        EventBus::new(),
+        EventBus::builder().handler(tx).build().unwrap(),
         CancellationToken::new(),
     )
     .await
@@ -611,6 +661,18 @@ async fn dns01_startup_sequence_cleanup_and_graceful_shutdown() {
     );
 
     guard.shutdown().await;
+    let mut delivered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        delivered.push(event);
+    }
+    assert_eq!(
+        delivered.first().unwrap().summary.as_deref(),
+        Some("bootstrapping workers")
+    );
+    assert_eq!(
+        delivered.last().unwrap().summary.as_deref(),
+        Some("shutdown complete")
+    );
     assert!(
         log.lock()
             .unwrap()
@@ -735,7 +797,7 @@ async fn cgnat_skips_v4_ddns_and_ipv6_rotation_cascades() {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(Vec::new()));
     let bus = EventBus::new();
-    let mut rx = bus.subscribe();
+    let mut rx = bus.subscribe_events();
     let (v6_1, v6_2): (Ipv6Addr, Ipv6Addr) = (
         "240e:3b0:1111::10".parse().unwrap(),
         "240e:3b0:2222::20".parse().unwrap(),
@@ -943,6 +1005,7 @@ async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_json(resp).await;
+    assert_eq!(body["restart_required"], false);
     assert_eq!(
         (&body["ok"], &body["applied"]),
         (&serde_json::json!(true), &serde_json::json!(true))
@@ -984,6 +1047,7 @@ async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
 
     // Partial POST /api/config preserves omitted email & blank secret, and hot-reloads port 443 -> 8443.
     let patch = serde_json::json!({
+        "api_bind": "127.0.0.1:19111",
         "domains": ["app.windy-rain.cn"],
         "dns": {"provider": "cloudflare", "api_token": ""},
         "upnp": {"external_port": 8443, "local_port": 8443, "protocol": "tcp"}
@@ -1001,6 +1065,7 @@ async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
         .await
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(body_json(resp2).await["restart_required"], true);
     let saved = Config::load(&cfg_path).unwrap();
     assert_eq!(saved.acme.email.as_deref(), Some("ops@example.com"));
     match saved.dns {
@@ -1036,6 +1101,7 @@ async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
         .await
         .unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
+    assert_eq!(body_json(resp3).await["restart_required"], true);
     wait_until(
         "keyless HTTP-01 runs via port 80 and leaves Dns Idle",
         || {
@@ -1070,11 +1136,8 @@ async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
 async fn renew_once_domain_change_staging_switch_and_key_validation_before_disk_write() {
     let dir = tempfile::tempdir().unwrap();
     let reload_log = dir.path().join("reloads.log");
-    let count_lines = |p: &std::path::Path| {
-        std::fs::read_to_string(p)
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
-    };
+    let count_lines =
+        |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |s| s.lines().count());
 
     let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
     cfg.reload_hook = Some(format!("echo reload >> {}", reload_log.display()));
@@ -1200,10 +1263,23 @@ async fn quic_dual_stack_partial_upnp_degradation_self_heals_on_check_and_renew(
     );
 
     fail_udp.store(false, Ordering::SeqCst);
-    let _ = guard.check_now().await;
+    assert_eq!(
+        bus.snapshot().tasks[&WorkerId::Supervisor].status,
+        TaskStatus::Degraded
+    );
+    assert_eq!(guard.check_now().await.mapped_ports.len(), 2);
     let snap = bus.snapshot();
+    assert_eq!(snap.tasks[&WorkerId::Supervisor].status, TaskStatus::Ready);
     assert_eq!(snap.tasks[&WorkerId::Network].status, TaskStatus::Ready);
     assert_eq!(snap.last_check.unwrap().mapped_ports.len(), 2);
+    fail_udp.store(true, Ordering::SeqCst);
+    guard.network().map_business_port_best_effort().await;
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|op| op.starts_with("upnp_remove"))
+    );
     guard.shutdown().await;
     let seq = log.lock().unwrap().clone();
     assert!(
@@ -1217,6 +1293,7 @@ async fn quic_dual_stack_partial_upnp_degradation_self_heals_on_check_and_renew(
     primary.fail_udp.store(true, Ordering::SeqCst);
     let mut fallback = MockPortMapper::new(gw, Arc::clone(&log_fb));
     fallback.tag = "natpmp";
+    let fail_fallback = fallback.fail_udp.clone();
     let fb = ChainedPortMapper::new(Arc::new(primary), Arc::new(fallback));
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 443);
     fb.add_port(IpProtocol::Tcp, 443, local, 3600, "h3")
@@ -1237,6 +1314,15 @@ async fn quic_dual_stack_partial_upnp_degradation_self_heals_on_check_and_renew(
         ]
     );
 
+    fail_fallback.store(true, Ordering::SeqCst);
+    let error = fb
+        .add_port(IpProtocol::Udp, 443, local, 3600, "h3")
+        .await
+        .unwrap_err();
+    let report = format!("{error:#}");
+    assert_eq!(report.matches("upnp UDP unavailable").count(), 1);
+    assert_eq!(report.matches("natpmp UDP unavailable").count(), 1);
+
     let crab = NatPmpPortMapper::new(Duration::from_secs(1));
     assert!(
         crab.add_port(IpProtocol::Tcp, 0, local, 3600, "test")
@@ -1245,12 +1331,79 @@ async fn quic_dual_stack_partial_upnp_degradation_self_heals_on_check_and_renew(
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn stalled_txt_removal_times_out_and_retries() {
+    let backend = Arc::new(MockDns::new(Arc::default()));
+    let dns = DnsWorker::new(
+        Some(backend.clone()),
+        TimingConfig::default(),
+        EventBus::new(),
+    );
+    let name = "_acme-challenge.example.com";
+    dns.add_txt(name, "token").await.unwrap();
+    backend.stall_remove.store(true, Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(35), dns.remove_txt(name, "token"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(30));
+    assert!(backend.txt.lock().unwrap()[name].is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dns_context_preserves_provider_errors_and_timeout_causes() {
+    let mut backend = MockDns::new(Arc::default());
+    backend.fail_times = usize::MAX;
+    backend.failure =
+        || anyhow!(dns_update::Error::BadRequest).context("provider rejected request");
+    let attempts = backend.attempts.clone();
+    let bus = EventBus::new();
+    let dns = DnsWorker::new(
+        Some(Arc::new(backend)),
+        TimingConfig::default(),
+        bus.clone(),
+    );
+    let error = dns
+        .sync_domains(
+            &["example.com".into()],
+            Some(Ipv4Addr::LOCALHOST),
+            Some(Ipv6Addr::LOCALHOST),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(dns_update::Error::BadRequest)
+    ));
+    let detail = format!("{error:#}");
+    for ty in ["A", "AAAA"] {
+        assert!(detail.contains(&format!(
+            "example.com {ty}: provider rejected request: Bad request"
+        )));
+    }
+    assert_eq!(
+        bus.snapshot().tasks[&WorkerId::Dns].last_error.as_ref(),
+        Some(&detail)
+    );
+
+    let timeout = dns.wait_txt("example.com", "missing").await.unwrap_err();
+    assert!(timeout.is::<tokio::time::error::Elapsed>());
+    assert!(
+        timeout
+            .to_string()
+            .contains("TXT propagation timeout for example.com")
+    );
+}
+
 #[tokio::test]
 async fn dns_retry_min_ttl_and_multi_domain_partial_error_aggregation() {
     // 1. Transient retry vs Unauthorized fail-fast.
     let mut transient = MockDns::new(Arc::default());
     transient.fail_times = 2;
-    transient.fail_msg = "Client(\"temporary timeout\")";
+    transient.failure = || anyhow!(dns_update::Error::Client("temporary timeout".into()));
     let t_attempts = Arc::clone(&transient.attempts);
     let t_dns = DnsWorker::new(
         Some(Arc::new(transient)),
@@ -1273,7 +1426,7 @@ async fn dns_retry_min_ttl_and_multi_domain_partial_error_aggregation() {
 
     let mut auth = MockDns::new(Arc::default());
     auth.fail_times = 5;
-    auth.fail_msg = "Unauthorized";
+    auth.failure = || anyhow!("Unauthorized");
     let a_attempts = Arc::clone(&auth.attempts);
     let a_dns = DnsWorker::new(
         Some(Arc::new(auth)),
@@ -1299,7 +1452,7 @@ async fn dns_retry_min_ttl_and_multi_domain_partial_error_aggregation() {
     // 2. Multi-domain partial failure must NOT be clobbered to Ready by a subsequent domain's success.
     let mut partial = MockDns::new(Arc::default());
     partial.fail_domain = Some("a.example.com".into());
-    partial.fail_msg = "Unauthorized";
+    partial.failure = || anyhow!(dns_update::Error::Unauthorized);
     let bus = EventBus::new();
     let p_dns = DnsWorker::new(
         Some(Arc::new(partial)),
@@ -1402,7 +1555,7 @@ async fn manual_check_and_lan_change_converge_to_ddns_and_upnp() {
     ));
     let samples = Arc::new(Mutex::new(public_samples(ip1)));
     let mut dns_inner = MockDns::new(Arc::default());
-    dns_inner.fail_msg = "Unauthorized";
+    dns_inner.failure = || anyhow!(dns_update::Error::Unauthorized);
     let dns = Arc::new(dns_inner);
     let bus = EventBus::new();
 
@@ -1470,13 +1623,160 @@ async fn manual_check_and_lan_change_converge_to_ddns_and_upnp() {
                 && ext == 8443
                 && addr == SocketAddr::new(lan2, 8443))
     );
+    let port = (IpProtocol::Tcp, 8443);
+    mapper
+        .table
+        .lock()
+        .unwrap()
+        .get_mut(&port)
+        .unwrap()
+        .internal_client = "192.168.1.60".into();
+    // Finish an in-flight probe after shutdown, when the port belongs to another host.
+    let net = guard.network();
+    samples.lock().unwrap().lan_ip = Some(Ipv4Addr::new(192, 168, 1, 60).into());
+    let check = net.check_now();
+    tokio::pin!(check);
+    tokio::select! {
+        biased;
+        _ = &mut check => panic!("probe must yield"),
+        _ = ready(()) => {}
+    }
     guard.shutdown().await;
+    let adds = mapper.adds.lock().unwrap().len();
+    check.await;
+    assert_eq!(mapper.adds.lock().unwrap().len(), adds);
+    assert_eq!(
+        bus.snapshot().tasks[&WorkerId::Network].status,
+        TaskStatus::Idle
+    );
+    assert!(mapper.table.lock().unwrap().contains_key(&port));
+}
+
+#[test]
+fn normalized_domains_keep_first_seen_order_and_wildcard_fallback() {
+    let mut cfg = Config {
+        domains: [
+            " B.Example.com. ",
+            "*.Example.com",
+            "a.example.com",
+            "b.example.com",
+        ]
+        .map(String::from)
+        .into(),
+        ..Config::default()
+    };
+    let targets = ["b.example.com", "a.example.com"];
+    assert_eq!(cfg.ddns_domains(), targets);
+    cfg.normalize();
+    assert_eq!(
+        cfg.domains,
+        ["b.example.com", "*.example.com", "a.example.com"]
+    );
+    assert_eq!(cfg.ddns_domains(), targets);
+    cfg.domains = vec!["*.B.Example.com.".into(), "*.a.example.com".into()];
+    assert_eq!(cfg.ddns_domains(), ["b.example.com"]);
+}
+
+#[test]
+fn domain_validation_checks_labels_and_total_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
+    let max = format!("{}{}", "a.".repeat(95), "b".repeat(63));
+    assert_eq!(max.len(), 253);
+    cfg.domains = vec![format!("{max}."), "*.xn--bcher-kva.example".into()];
+    cfg.normalize();
+    cfg.validate().unwrap();
+    for invalid in [
+        "localhost",
+        "127.0.0.1",
+        "*.127.0.0.1",
+        "::1",
+        "https://example.com",
+        "example.com:443",
+        "example.com/path",
+        "bad name.com",
+        "bad..example.com",
+        "example.com..",
+        "example.com .",
+        "-bad.com",
+        "bad-.com",
+        "bad_name.com",
+        "*. example.com",
+        &format!("{}.com", "a".repeat(64)),
+        &format!("a{max}"),
+        &format!("*.{max}"),
+    ] {
+        cfg.domains = vec![invalid.into()];
+        cfg.normalize();
+        assert!(cfg.validate().is_err(), "accepted {invalid}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_input_is_rejected_before_lookup_or_config_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
+    cfg.acme.email = Some("ops+cert@example.com".into());
+    cfg.save(&path).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let app = build_router(Arc::new(ApiState::new(
+        EventBus::new(),
+        path.clone(),
+        Some(cfg),
+        None,
+        false,
+    )));
+    for (uri, patch) in [
+        ("/api/config", r#"{"domains":["bad..example.com"]}"#),
+        ("/api/detect-ns", r#"{"domain":"bad..example.com"}"#),
+        ("/api/config", r#"{"acme":{"email":"ops@@example.com"}}"#),
+        ("/api/config", r#"{"acme":{"email":"a..b@example.com"}}"#),
+        ("/api/config", r#"{"acme":{"email":"ops@bad-.com"}}"#),
+        ("/api/config", r#"{"acme":{"account_path":""}}"#),
+        ("/api/config", r#"{"acme":{"cert_path":" "}}"#),
+        ("/api/config", r#"{"acme":{"key_path":""}}"#),
+        ("/api/config", r#"{"timing":{"op_timeout_secs":0}}"#),
+        ("/api/config", r#"{"timing":{"ip_check_secs":0}}"#),
+        ("/api/config", r#"{"timing":{"upnp_renew_secs":0}}"#),
+        ("/api/config", r#"{"timing":{"acme_check_secs":0}}"#),
+    ] {
+        let req = Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(patch))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{patch}");
+        if uri == "/api/detect-ns" {
+            assert!(
+                body_json(resp).await["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid domain")
+            );
+        }
+    }
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }
 
 #[test]
 fn config_validation_normalization_resolver_and_helpers() {
     let dir = tempfile::tempdir().unwrap();
     let base = test_config(&dir, 8443, ChallengeMode::Dns01);
+
+    let legacy = dir.path().join("legacy.toml");
+    std::fs::write(
+        &legacy,
+        format!(
+            "{}\n[deploy]\nreload_hook='reload'",
+            toml::to_string(&base).unwrap()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        Config::load(legacy).unwrap().reload_hook.as_deref(),
+        Some("reload")
+    );
 
     let invalid_cases: Vec<Config> = vec![
         {
@@ -1557,6 +1857,7 @@ fn config_validation_normalization_resolver_and_helpers() {
     }
 
     let mut good = base;
+    good.acme.email = Some("  ".into());
     good.domains = vec![
         " *.Example.COM. ".into(),
         "App.Example.COM.".into(),
@@ -1571,6 +1872,7 @@ fn config_validation_normalization_resolver_and_helpers() {
     });
     good.normalize();
     good.validate().unwrap();
+    assert!(good.acme.email.is_none());
     assert_eq!(good.domains, vec!["*.example.com", "app.example.com"]);
     assert_eq!(good.ddns_domains(), vec!["app.example.com"]);
 
@@ -1627,17 +1929,30 @@ fn config_validation_normalization_resolver_and_helpers() {
             ServerOrderingStrategy::RoundRobin
         )
     );
-    assert_eq!(public_resolver_config().name_servers().len(), 8); // 4 upstreams x (UDP + TCP)
+    let cfg = public_resolver_config();
+    assert_eq!(cfg.name_servers().len(), 4);
+    assert!(
+        cfg.name_servers()
+            .iter()
+            .all(|ns| ns.connections.len() == 2)
+    ); // UDP + TCP per upstream
 
     let (cert_a, cert_b) = (
         gen_test_cert("a.example.com"),
         gen_test_cert("b.example.com"),
     );
     let resolver = Arc::new(DynamicCertResolver::default());
+    let mismatch = resolver
+        .load_pem(&cert_a.cert_pem, &cert_b.key_pem)
+        .unwrap_err();
+    assert!(matches!(
+        mismatch.downcast_ref(),
+        Some(rustls::Error::InconsistentKeys(_))
+    ));
     assert!(
-        resolver
-            .load_pem(&cert_a.cert_pem, &cert_b.key_pem)
-            .is_err()
+        mismatch
+            .to_string()
+            .contains("certificate and private key do not match")
     );
     resolver
         .load_pem(&cert_a.cert_pem, &cert_a.key_pem)
@@ -1824,6 +2139,7 @@ async fn upnp_target_verification_protects_foreign_hosts_restores_http01_and_cat
     let (mut deps5, _) = live_deps(pub_ip, Arc::default());
     let mut m5 = MockPortMapper::new(gw, Arc::default());
     m5.lie_port = Some(9999);
+    let table = m5.table.clone();
     deps5.mapper = Arc::new(m5);
     let g5 = CertPilot::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
@@ -1838,6 +2154,7 @@ async fn upnp_target_verification_protects_foreign_hosts_restores_http01_and_cat
     assert!(net5.last_error.as_deref().unwrap_or("").contains("9999"));
     assert!(bus5.snapshot().last_check.unwrap().mapped_ports.is_empty());
     g5.shutdown().await;
+    assert!(table.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1929,7 +2246,7 @@ async fn raii_drop_cleans_up_service_daemon_http01_port80_and_dns01_txt() {
         Duration::from_millis(80),
         run_http01_standalone(0, &ctx3, async |port, _| {
             *bp.lock().unwrap() = port;
-            std::future::pending::<Result<IssuedCert>>().await
+            pending::<Result<IssuedCert>>().await
         }),
     )
     .await;
@@ -1946,6 +2263,21 @@ async fn raii_drop_cleans_up_service_daemon_http01_port80_and_dns01_txt() {
     )
     .await;
 
+    m3.stall_http_verify.store(true, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            ctx3.net.borrow_tcp(80, 9999, 180)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!m3.stall_http_verify.load(Ordering::SeqCst));
+    wait_until("cancel during verification must restore nginx", || {
+        m3.table.lock().unwrap().get(&(IpProtocol::Tcp, 80)) == Some(&nginx)
+    })
+    .await;
+
     // 4. External timeout dropping run_dns01_batch cleans up written TXT records.
     let dns_mock = Arc::new(MockDns::new(Arc::default()));
     let dns_w = Arc::new(DnsWorker::new(
@@ -1957,7 +2289,7 @@ async fn raii_drop_cleans_up_service_daemon_http01_port80_and_dns01_txt() {
     let timed_out_dns = tokio::time::timeout(
         Duration::from_millis(80),
         run_dns01_batch(&dns_w, &challenges, &CancellationToken::new(), async || {
-            std::future::pending::<Result<IssuedCert>>().await
+            pending::<Result<IssuedCert>>().await
         }),
     )
     .await;
@@ -1971,4 +2303,328 @@ async fn raii_drop_cleans_up_service_daemon_http01_port80_and_dns01_txt() {
             .is_some_and(Vec::is_empty)
     })
     .await;
+
+    dns_mock.stall_remove.store(true, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    let batch = run_dns01_batch(&dns_w, &challenges, &cancel, async || {
+        Err(anyhow!("test failure"))
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), batch)
+            .await
+            .is_err()
+    );
+    assert!(!dns_mock.stall_remove.load(Ordering::SeqCst));
+    wait_until("cancel during TXT deletion must retry cleanup", || {
+        dns_mock.txt.lock().unwrap().values().all(Vec::is_empty)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_certificate_write_rolls_back_key_and_rejects_wrong_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
+    cfg.acme.cert_path = dir.path().to_owned(); // cannot rename a file over a directory
+    for old in [None, Some("previous-key")] {
+        if let Some(key) = old {
+            std::fs::write(&cfg.acme.key_path, key).unwrap();
+        }
+        let (deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
+        let bus = EventBus::new();
+        let error = CertPilot::renew_once_with_backends(cfg.clone(), true, deps, bus.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            bus.snapshot().tasks[&WorkerId::Acme].status,
+            TaskStatus::Error
+        );
+        assert!(error.is::<std::io::Error>());
+        assert!(
+            error
+                .to_string()
+                .contains(&cfg.acme.cert_path.display().to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg.acme.key_path).ok().as_deref(),
+            old
+        );
+    }
+    let path = account_path_for_env(&cfg.acme.account_path, cfg.acme.staging);
+    std::fs::write(
+        path,
+        r#"{"directory":"https://acme-v02.api.letsencrypt.org/directory"}"#,
+    )
+    .unwrap();
+    let err = CertPilot::renew_once(cfg.clone(), true).await.unwrap_err();
+    assert!(err.to_string().contains("does not match"), "{err}");
+
+    // A file as a parent directory must fail locally, before account creation.
+    cfg.acme.account_path =
+        account_path_for_env(&cfg.acme.account_path, cfg.acme.staging).join("child.json");
+    let error = CertPilot::renew_once(cfg, true).await.unwrap_err();
+    assert!(error.is::<std::io::Error>());
+    assert!(error.to_string().contains("read ACME account"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_reload_retries_without_reissuing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
+    cfg.timing.acme_check_secs = 1;
+    cfg.reload_hook = Some(
+        r#"echo attempt >> "$CERTPILOT_CERT_PATH.log"; test -f "$CERTPILOT_CERT_PATH.ready""#
+            .into(),
+    );
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), log.clone());
+    let bus = EventBus::new();
+    let service = CertPilot::start_with_backends(cfg, deps, bus.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.snapshot().tasks[&WorkerId::Acme].status,
+        TaskStatus::Degraded
+    );
+    std::fs::write(dir.path().join("fullchain.pem.ready"), "").unwrap();
+    wait_until("retry reload with fresh certificate", || {
+        std::fs::read_to_string(dir.path().join("fullchain.pem.log"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 2
+    })
+    .await;
+    service.shutdown().await;
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|op| *op == "acme_issued_dns01")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn short_lease_renews_and_http01_reserves_business_port() {
+    let mapper = Arc::new(MockPortMapper::new(GatewayInfo::default(), Arc::default()));
+    let net = Arc::new(NetworkWorker::new(
+        UpnpConfig {
+            external_port: 80,
+            local_port: 8080,
+            lease_secs: 1,
+            ..Default::default()
+        },
+        TimingConfig::default(),
+        mapper.clone(),
+        Arc::new(MockProber::static_samples(public_samples(Ipv4Addr::new(
+            120, 20, 30, 42,
+        )))),
+        EventBus::new(),
+    ));
+    net.check_now().await;
+    net.map_business_port_best_effort().await;
+    let lease = net.borrow_tcp(80, 9999, 180).await.unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            net.map_business_port_best_effort()
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        mapper.table.lock().unwrap()[&(IpProtocol::Tcp, 80)].internal_port,
+        9999
+    );
+    lease.release().await;
+    let count = mapper.adds.lock().unwrap().len();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(net.run_loop(cancel.clone()));
+    wait_until("short lease should renew", || {
+        mapper.adds.lock().unwrap().len() > count
+    })
+    .await;
+    assert_eq!(
+        mapper.table.lock().unwrap()[&(IpProtocol::Tcp, 80)].internal_port,
+        8080
+    );
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_startup_removes_business_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let (deps, dns) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
+    dns.fail_flag.store(true, Ordering::SeqCst);
+    let start = CertPilot::start_with_backends(
+        test_config(&dir, 8443, ChallengeMode::Dns01),
+        deps,
+        EventBus::new(),
+        CancellationToken::new(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), start)
+            .await
+            .is_err()
+    );
+    assert!(dns.attempts.load(Ordering::SeqCst) > 0);
+    wait_until("drop during DDNS must unmap", || {
+        dns.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| op == "upnp_remove:8443")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelled_startup_waits_for_txt_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (deps, dns) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
+    dns.stall_remove.store(true, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    let start = CertPilot::start_with_backends(
+        test_config(&dir, 8443, ChallengeMode::Dns01),
+        deps,
+        EventBus::new(),
+        cancel.clone(),
+    );
+    tokio::pin!(start);
+    tokio::select! {
+        biased;
+        _ = &mut start => panic!("expected stalled TXT deletion"),
+        _ = wait_until("TXT deletion started", || !dns.stall_remove.load(Ordering::SeqCst)) => {}
+    }
+    cancel.cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), start)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(dns.txt.lock().unwrap().values().all(Vec::is_empty));
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_dropped_port_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
+    let mapper = Arc::new(MockPortMapper::new(GatewayInfo::default(), Arc::default()));
+    deps.mapper = mapper.clone();
+    let service = CertPilot::start_with_backends(
+        test_config(&dir, 8443, ChallengeMode::Dns01),
+        deps,
+        EventBus::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let lease = service
+        .network()
+        .borrow_tcp(80, 9999, 180)
+        .await
+        .unwrap()
+        .unwrap();
+    mapper.stall_http_verify.store(true, Ordering::SeqCst);
+    drop(lease);
+    let shutdown = service.shutdown();
+    tokio::pin!(shutdown);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+            .await
+            .is_err()
+    );
+    assert!(!mapper.stall_http_verify.load(Ordering::SeqCst));
+    mapper.resume_http_verify.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .unwrap();
+    assert!(
+        !mapper
+            .table
+            .lock()
+            .unwrap()
+            .contains_key(&(IpProtocol::Tcp, 80))
+    );
+}
+
+#[tokio::test]
+async fn daemon_cancels_stalled_acme_and_reports_boot_failure() {
+    struct Stalled;
+    impl AcmeClient for Stalled {
+        fn issue<'a>(
+            &'a self,
+            _: &'a [String],
+            _: &'a ChallengeMode,
+            _: &'a ChallengeContext,
+        ) -> BoxFuture<'a, Result<IssuedCert>> {
+            Box::pin(pending())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let bus = EventBus::new();
+    let daemon = HotReloadDaemon::with_backends_factory(bus.clone(), |cfg| {
+        let (mut deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
+        if cfg.acme.staging {
+            deps.acme = Arc::new(Stalled)
+        } else {
+            deps.acme = Arc::new(MockAcme {
+                fail_after_prepare: true,
+                ..MockAcme::ok(Arc::default())
+            })
+        }
+        Ok(deps)
+    });
+    let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
+    daemon.apply(cfg.clone()).await.unwrap();
+    wait_until("issuing", || {
+        bus.snapshot().tasks[&WorkerId::Acme].status == TaskStatus::Running
+    })
+    .await;
+    cfg.acme.staging = false;
+    tokio::time::timeout(Duration::from_secs(2), daemon.apply(cfg))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_until("failed startup", || bus.snapshot().stage == "boot_failed").await;
+    assert!(
+        bus.snapshot().tasks[&WorkerId::Supervisor]
+            .last_error
+            .is_some()
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_does_not_block_shutdown() {
+    let listener = bind_loopback("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/events", listener.local_addr().unwrap());
+    let state = ApiState::new(EventBus::new(), Default::default(), None, None, false);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(certpilot::api::serve_listener(
+        listener,
+        Arc::new(state),
+        cancel.clone(),
+    ));
+    let mut response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.chunk().await.unwrap().is_some());
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(response.chunk().await.unwrap().is_none());
 }

@@ -1,0 +1,32 @@
+# 复制到 certpilot.toml 后替换域名和凭证。请先用专用测试子域名。
+domains = ["home.example.com"]
+api_bind = "127.0.0.1:17890"
+# 外部服务可选。由 sh -c 执行，请按实际环境修改。
+# reload_hook = "nginx -s reload"
+
+[challenge]
+mode = "dns01"
+
+[dns]
+provider = "cloudflare"
+api_token = "REPLACE_WITH_YOUR_TOKEN"
+
+[upnp]
+enabled = true
+protocol = "tcp" # tcp、udp 或 both
+external_port = 443
+local_port = 8443
+lease_secs = 3600
+
+[acme]
+staging = true # 确认测试签发成功后改为 false
+renew_before_days = 30
+account_path = "./data/acme-account.json"
+cert_path = "./data/fullchain.pem"
+key_path = "./data/privkey.pem"
+
+[timing]
+op_timeout_secs = 5
+ip_check_secs = 120
+upnp_renew_secs = 1500
+acme_check_secs = 43200

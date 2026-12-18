@@ -2,18 +2,19 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use axum::Router;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
-    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Account, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt, NewAccount, NewOrder,
+    OrderStatus, RetryPolicy,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -27,14 +28,14 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{
     AcmeConfig, ChallengeMode, Config, normalize_domain, strip_wildcard, write_atomic,
 };
-use crate::state::{EventBus, EventLevel, TaskStatus, WorkerId};
+use crate::events::{EventBus, EventLevel, WorkerId, WorkerReporter};
 use crate::workers::BoxFuture;
 use crate::workers::dns::DnsWorker;
 use crate::workers::network::{EPHEMERAL_PORT_LEASE_SECS, NetworkWorker};
 
 #[derive(Debug, Default)]
 pub struct DynamicCertResolver {
-    current: ArcSwap<Option<Arc<CertifiedKey>>>,
+    current: ArcSwapOption<CertifiedKey>,
 }
 
 impl DynamicCertResolver {
@@ -43,21 +44,21 @@ impl DynamicCertResolver {
             CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                 .collect::<std::result::Result<_, _>>()
                 .context("parse cert PEM")?;
-        let leaf = certs.first().ok_or_else(|| anyhow!("empty cert PEM"))?;
+        let leaf = certs.first().context("empty cert PEM")?;
         let info = inspect_der(leaf.as_ref())?;
         let key =
             PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse private key PEM")?;
-        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
-            .map_err(|e| anyhow!("unsupported key: {e}"))?;
+        let signing =
+            rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).context("unsupported key")?;
         let ck = CertifiedKey::new(certs, signing);
         ck.keys_match()
-            .map_err(|e| anyhow!("certificate and private key do not match: {e}"))?;
+            .context("certificate and private key do not match")?;
         Ok((info, Arc::new(ck)))
     }
 
     pub fn load_pem(&self, cert_pem: &str, key_pem: &str) -> Result<()> {
         let (_, ck) = Self::parse_cert_and_key(cert_pem, key_pem)?;
-        self.current.store(Arc::new(Some(ck)));
+        self.current.store(Some(ck));
         Ok(())
     }
 
@@ -96,7 +97,7 @@ impl DynamicCertResolver {
 
 impl ResolvesServerCert for DynamicCertResolver {
     fn resolve(&self, _ch: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.current.load().as_ref().clone()
+        self.current.load_full()
     }
 }
 
@@ -109,10 +110,9 @@ pub struct CertInfo {
 
 impl CertInfo {
     pub fn covers_domains(&self, domains: &[String]) -> bool {
-        domains.iter().all(|d| {
-            let target = normalize_domain(d);
-            self.dns_names.iter().any(|san| san == &target)
-        })
+        domains
+            .iter()
+            .all(|d| self.dns_names.contains(&normalize_domain(d)))
     }
 
     pub fn matches_staging(&self, want_staging: bool) -> bool {
@@ -124,14 +124,11 @@ impl CertInfo {
 }
 
 fn inspect_der(der: &[u8]) -> Result<CertInfo> {
-    let (_, cert) =
-        x509_parser::parse_x509_certificate(der).map_err(|e| anyhow!("x509 parse: {e}"))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+    let (_, cert) = x509_parser::parse_x509_certificate(der).context("x509 parse")?;
+    let now = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs() as i64);
     let dns_names = cert
         .subject_alternative_name()
-        .map_err(|e| anyhow!("x509 SAN parse: {e}"))?
+        .context("x509 SAN parse")?
         .map(|ext| {
             ext.value
                 .general_names
@@ -153,7 +150,8 @@ fn inspect_der(der: &[u8]) -> Result<CertInfo> {
 pub fn inspect_cert(cert_pem: &str) -> Result<CertInfo> {
     let first = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .next()
-        .ok_or_else(|| anyhow!("empty cert chain"))??;
+        .context("empty cert chain")?
+        .context("parse cert PEM")?;
     inspect_der(first.as_ref())
 }
 
@@ -191,6 +189,34 @@ pub struct IssuedCert {
     pub key_pem: String,
 }
 
+fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl IssuedCert {
+    fn persist(&self, cfg: &AcmeConfig) -> Result<()> {
+        let key = &cfg.key_path;
+        let previous =
+            read_optional(key).with_context(|| format!("read previous key {}", key.display()))?;
+        write_atomic(key, self.key_pem.as_bytes(), true)?;
+        if let Err(e) = write_atomic(&cfg.cert_path, self.cert_pem.as_bytes(), false) {
+            match previous {
+                Some(bytes) => write_atomic(key, &bytes, true),
+                None => std::fs::remove_file(key).map_err(Into::into),
+            }
+            .with_context(|| {
+                format!("certificate write failed ({e:#}), key rollback also failed")
+            })?;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 pub struct ChallengeContext {
     pub ddns_domains: Vec<String>,
     pub dns: Arc<DnsWorker>,
@@ -218,34 +244,50 @@ impl LetsEncryptClient {
     }
 
     async fn account(&self) -> Result<Account> {
-        let builder = Account::builder()?;
+        let builder = Account::builder().context("initialize ACME client")?;
         let dir = if self.cfg.staging {
             LetsEncrypt::Staging.url()
         } else {
             LetsEncrypt::Production.url()
         };
         let path = account_path_for_env(&self.cfg.account_path, self.cfg.staging);
-        if path.exists() {
-            return Ok(builder
-                .from_credentials(serde_json::from_str::<AccountCredentials>(
-                    &std::fs::read_to_string(&path)?,
-                )?)
-                .await?);
+        if let Some(raw) =
+            read_optional(&path).with_context(|| format!("read ACME account {}", path.display()))?
+        {
+            let creds: serde_json::Value = serde_json::from_slice(&raw)
+                .with_context(|| format!("parse ACME account {}", path.display()))?;
+            let origin = dir.trim_end_matches("/directory");
+            ensure!(
+                creds["directory"].as_str().map_or_else(
+                    || creds["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with(&format!("{origin}/"))),
+                    |saved| saved == dir,
+                ),
+                "ACME account {} does not match {dir}",
+                path.display()
+            );
+            let creds = serde_json::from_value(creds).context("decode ACME account credentials")?;
+            return builder
+                .from_credentials(creds)
+                .await
+                .context("restore ACME account");
         }
         let mailto = self.cfg.email.as_ref().map(|e| format!("mailto:{e}"));
-        let contact: Vec<&str> = mailto.iter().map(String::as_str).collect();
         let (acc, creds) = builder
             .create(
                 &NewAccount {
-                    contact: &contact,
+                    contact: mailto.as_deref().as_slice(),
                     terms_of_service_agreed: true,
                     only_return_existing: false,
                 },
                 dir.into(),
                 None,
             )
-            .await?;
-        write_atomic(&path, &serde_json::to_vec_pretty(&creds)?, true)?;
+            .await
+            .context("create ACME account")?;
+        let bytes = serde_json::to_vec_pretty(&creds).context("serialize ACME account")?;
+        write_atomic(&path, &bytes, true)?;
         Ok(acc)
     }
 }
@@ -266,7 +308,8 @@ impl AcmeClient for LetsEncryptClient {
                 .account()
                 .await?
                 .new_order(&NewOrder::new(&ids))
-                .await?;
+                .await
+                .context("create ACME order")?;
             match challenge {
                 ChallengeMode::Dns01 => issue_dns01(&mut order, ctx).await,
                 ChallengeMode::Http01Standalone { local_port } => {
@@ -284,8 +327,12 @@ struct TxtCleanupGuard {
 
 impl TxtCleanupGuard {
     async fn cleanup(mut self) {
-        for (fqdn, val) in std::mem::take(&mut self.written) {
-            let _ = self.dns.remove_txt(&fqdn, &val).await;
+        self.written.reverse();
+        while let Some((fqdn, val)) = self.written.last() {
+            if let Err(e) = self.dns.remove_txt(fqdn, val).await {
+                tracing::warn!(%fqdn, error = %format_args!("{e:#}"), "TXT cleanup failed");
+            }
+            self.written.pop();
         }
     }
 }
@@ -296,11 +343,11 @@ impl Drop for TxtCleanupGuard {
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let (dns, written) = (Arc::clone(&self.dns), std::mem::take(&mut self.written));
-            handle.spawn(async move {
+            handle.spawn(self.dns.tracker.track_future(async move {
                 for (fqdn, val) in written {
                     let _ = dns.remove_txt(&fqdn, &val).await;
                 }
-            });
+            }));
         }
     }
 }
@@ -320,8 +367,8 @@ pub async fn run_dns01_batch(
         let work = async {
             for (domain, val) in challenges {
                 let fqdn = dns01_challenge_fqdn(domain);
+                guard.written.push((fqdn.clone(), val.clone()));
                 dns.add_txt(&fqdn, val).await?;
-                guard.written.push((fqdn, val.clone()));
             }
             for (fqdn, val) in &guard.written {
                 dns.wait_txt(fqdn, val).await?;
@@ -348,10 +395,12 @@ async fn for_each_pending_challenge(
         }
         let mut ch = auth
             .challenge(ty.clone())
-            .ok_or_else(|| anyhow!("no {ty:?} challenge"))?;
+            .with_context(|| format!("no {ty:?} challenge"))?;
         f(&mut ch);
         if ready {
-            ch.set_ready().await?;
+            ch.set_ready()
+                .await
+                .with_context(|| format!("mark {ty:?} challenge ready"))?;
         }
     }
     Ok(())
@@ -420,7 +469,7 @@ pub async fn run_http01_standalone(
     let (v4, v6) = r
         .egress
         .ddns_targets()
-        .ok_or_else(|| anyhow!("HTTP-01 requires a verified public IP"))?;
+        .context("HTTP-01 requires a verified public IP")?;
     let (bind_port, need_v4, need_v6, sync_v6) =
         match (v4.is_some(), v6.is_some(), ctx.net.upnp_enabled()) {
             (true, false, _) => (local_port, true, false, false),
@@ -487,7 +536,7 @@ pub async fn run_http01_standalone(
                     .await?;
             }
             if ctx.dns.is_configured() {
-                let ddns_v6 = sync_v6.then_some(v6).flatten();
+                let ddns_v6 = v6.filter(|_| sync_v6);
                 ctx.dns
                     .sync_domains(&ctx.ddns_domains, v4, ddns_v6, true)
                     .await?;
@@ -538,7 +587,10 @@ async fn finalize(order: &mut instant_acme::Order) -> Result<IssuedCert> {
         .initial_delay(Duration::from_secs(1))
         .backoff(1.25)
         .timeout(Duration::from_secs(90));
-    let status = order.poll_ready(&policy).await?;
+    let status = order
+        .poll_ready(&policy)
+        .await
+        .context("wait for ACME order readiness")?;
     if status != OrderStatus::Ready {
         let mut details = Vec::new();
         let mut auths = order.authorizations();
@@ -557,8 +609,11 @@ async fn finalize(order: &mut instant_acme::Order) -> Result<IssuedCert> {
         }
         bail!("ACME order status {status:?}: {}", details.join("; "));
     }
-    let key_pem = order.finalize().await?;
-    let cert_pem = order.poll_certificate(&policy).await?;
+    let key_pem = order.finalize().await.context("finalize ACME order")?;
+    let cert_pem = order
+        .poll_certificate(&policy)
+        .await
+        .context("retrieve ACME certificate")?;
     Ok(IssuedCert { cert_pem, key_pem })
 }
 
@@ -573,8 +628,10 @@ pub struct AcmeWorker {
     cfg: Config,
     backend: Arc<dyn AcmeClient>,
     ctx: ChallengeContext,
+    reporter: WorkerReporter,
     resolver: Arc<DynamicCertResolver>,
     needs_bg_renew: Mutex<bool>,
+    reload_pending: AtomicBool,
 }
 
 impl AcmeWorker {
@@ -596,9 +653,11 @@ impl AcmeWorker {
         Self {
             cfg,
             backend,
+            reporter: ctx.bus.reporter(WorkerId::Acme),
             ctx,
             resolver: Arc::new(DynamicCertResolver::default()),
             needs_bg_renew: Mutex::new(false),
+            reload_pending: AtomicBool::new(false),
         }
     }
 
@@ -612,7 +671,7 @@ impl AcmeWorker {
         let (info, ck) = match DynamicCertResolver::parse_cert_and_key(&cert_pem, &key_pem) {
             Ok(pair) => pair,
             Err(e) => {
-                tracing::warn!(error = %e, "existing cert/key failed TLS validation; will re-issue");
+                tracing::warn!(error = %format_args!("{e:#}"), "existing cert/key failed TLS validation; will re-issue");
                 return None;
             }
         };
@@ -622,7 +681,7 @@ impl AcmeWorker {
         {
             return None;
         }
-        self.resolver.current.store(Arc::new(Some(ck)));
+        self.resolver.current.store(Some(ck));
         Some(info)
     }
 
@@ -631,7 +690,7 @@ impl AcmeWorker {
     }
     pub async fn renew(&self, force: bool) -> Result<CertRenewalResult> {
         self.load_or_issue(
-            self.cfg.acme.renew_before_days as i64,
+            i64::from(self.cfg.acme.renew_before_days),
             force,
             "cert still fresh",
         )
@@ -645,83 +704,69 @@ impl AcmeWorker {
         label: &str,
     ) -> Result<CertRenewalResult> {
         let mut needs_bg = self.needs_bg_renew.lock().await;
-        if !force && let Some(info) = self.load_valid_disk_cert(min_days) {
-            *needs_bg = info.days_left <= self.cfg.acme.renew_before_days as i64;
-            self.ctx.bus.set_cert_days_left(Some(info.days_left));
-            self.ctx.bus.update_task(
-                WorkerId::Acme,
-                TaskStatus::Ready,
-                format!("{label} ({}d left)", info.days_left),
-                None,
-            );
-            return Ok(CertRenewalResult {
-                days_left: info.days_left,
-                renewed: false,
-            });
-        }
-        self.ctx.bus.update_task(
-            WorkerId::Acme,
-            TaskStatus::Running,
-            format!("issuing via {:?}", self.cfg.challenge),
-            None,
-        );
+        let (info, renewed, label) =
+            if !force && let Some(info) = self.load_valid_disk_cert(min_days) {
+                (info, false, label)
+            } else {
+                let info = self
+                    .issue_cert()
+                    .await
+                    .inspect_err(|e| self.reporter.error("cert issue failed", e))?;
+                (info, true, "cert active")
+            };
+        let days_left = info.days_left;
+        *needs_bg = !renewed && days_left <= i64::from(self.cfg.acme.renew_before_days);
+        self.ctx.bus.set_cert_days_left(Some(days_left));
+        self.reporter.ready(format!("{label} ({days_left}d left)"));
+        Ok(CertRenewalResult { days_left, renewed })
+    }
+
+    async fn issue_cert(&self) -> Result<CertInfo> {
+        self.reporter
+            .running(format!("issuing via {:?}", self.cfg.challenge));
         let issued = self
-            .backend
-            .issue(&self.cfg.domains, &self.cfg.challenge, &self.ctx)
+            .ctx
+            .cancel
+            .run_until_cancelled(self.backend.issue(
+                &self.cfg.domains,
+                &self.cfg.challenge,
+                &self.ctx,
+            ))
             .await
-            .inspect_err(|e| {
-                self.ctx.bus.update_task(
-                    WorkerId::Acme,
-                    TaskStatus::Error,
-                    "cert issue failed",
-                    Some(e.to_string()),
-                )
-            })?;
+            .context("ACME issuance cancelled")??;
         let (info, ck) =
             DynamicCertResolver::parse_cert_and_key(&issued.cert_pem, &issued.key_pem)?;
-        write_atomic(&self.cfg.acme.key_path, issued.key_pem.as_bytes(), true)?;
-        write_atomic(&self.cfg.acme.cert_path, issued.cert_pem.as_bytes(), false)?;
-        self.resolver.current.store(Arc::new(Some(ck)));
-        *needs_bg = false;
-        self.ctx.bus.set_cert_days_left(Some(info.days_left));
-        self.ctx.bus.update_task(
-            WorkerId::Acme,
-            TaskStatus::Ready,
-            format!("cert active ({}d left)", info.days_left),
-            None,
+        ensure!(
+            info.days_left > 0
+                && info.covers_domains(&self.cfg.domains)
+                && info.matches_staging(self.cfg.acme.staging),
+            "issued certificate does not match expected validity, domains or environment"
         );
-        Ok(CertRenewalResult {
-            days_left: info.days_left,
-            renewed: true,
-        })
+        issued.persist(&self.cfg.acme)?;
+        self.resolver.current.store(Some(ck));
+        Ok(info)
     }
 
     pub async fn run_reload_hook(&self) -> Result<()> {
         let Some(cmd) = &self.cfg.reload_hook else {
             return Ok(());
         };
-        self.ctx.bus.emit(
-            WorkerId::Acme,
-            EventLevel::Info,
-            "reload",
-            "running reload_hook",
-        );
+        self.reload_pending.store(true, Ordering::Relaxed);
+        self.reporter
+            .emit(EventLevel::Info, "reload", "running reload_hook");
         let mut child = Command::new("sh");
         child
             .args(["-c", cmd])
             .env("CERTPILOT_CERT_PATH", &self.cfg.acme.cert_path)
             .env("CERTPILOT_KEY_PATH", &self.cfg.acme.key_path)
             .kill_on_drop(true);
-        let st = tokio::time::timeout(self.cfg.timing.hook_timeout(), child.status())
+        let timeout = self.cfg.timing.hook_timeout();
+        let st = tokio::time::timeout(timeout, child.status())
             .await
-            .map_err(|_| {
-                anyhow!(
-                    "reload_hook timed out after {:?}: {cmd}",
-                    self.cfg.timing.hook_timeout()
-                )
-            })?
-            .with_context(|| format!("spawn reload_hook: {cmd}"))?;
-        ensure!(st.success(), "reload_hook failed ({st}): {cmd}");
+            .with_context(|| format!("reload_hook timed out after {timeout:?}"))?
+            .context("run reload_hook")?;
+        ensure!(st.success(), "reload_hook failed ({st})");
+        self.reload_pending.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -738,16 +783,14 @@ impl AcmeWorker {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tick.tick() => match self.renew(false).await {
-                    Ok(ev) if ev.renewed => if let Err(e) = self.run_reload_hook().await {
-                        self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Degraded, "reload_hook failed", Some(e.to_string()));
+                    Ok(ev) if ev.renewed || self.reload_pending.load(Ordering::Relaxed) => if let Err(e) = self.run_reload_hook().await {
+                        self.reporter.degraded("reload_hook failed", e);
                     },
                     Ok(_) => {}
-                    Err(e) => self.ctx.bus.update_task(WorkerId::Acme, TaskStatus::Degraded, "renewal failed", Some(e.to_string())),
+                    Err(e) => self.reporter.degraded("renewal failed", e),
                 }
             }
         }
-        self.ctx
-            .bus
-            .update_task(WorkerId::Acme, TaskStatus::Idle, "stopped", None);
+        self.reporter.idle("stopped");
     }
 }

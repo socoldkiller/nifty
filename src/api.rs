@@ -20,7 +20,7 @@ use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, all_provider_guides, is_loopback_authority};
-use crate::state::EventBus;
+use crate::events::EventBus;
 use crate::supervisor::HotReloadDaemon;
 use crate::workers::dns::detect_provider_by_ns;
 use crate::workers::network::run_one_shot_check;
@@ -31,8 +31,10 @@ pub struct ApiState {
     pub bus: EventBus,
     pub config_path: PathBuf,
     cfg: RwLock<Option<Config>>,
+    startup_bind: String,
     runtime: Option<Arc<HotReloadDaemon>>,
     write_lock: tokio::sync::Mutex<()>,
+    stop: CancellationToken,
     daemon_mode: bool,
 }
 
@@ -47,9 +49,14 @@ impl ApiState {
         Self {
             bus,
             config_path,
+            startup_bind: cfg.as_ref().map_or_else(
+                || Config::default().api_bind,
+                |c| c.api_bind.trim().to_owned(),
+            ),
             cfg: RwLock::new(cfg),
             runtime,
             write_lock: tokio::sync::Mutex::new(()),
+            stop: CancellationToken::new(),
             daemon_mode,
         }
     }
@@ -95,8 +102,7 @@ async fn loopback_guard(req: Request<Body>, next: Next) -> Response {
         if hosts.next().is_some()
             || !first
                 .to_str()
-                .ok()
-                .is_some_and(|h| is_loopback_authority(h, false))
+                .is_ok_and(|h| is_loopback_authority(h, false))
         {
             return json_err(
                 StatusCode::FORBIDDEN,
@@ -112,7 +118,7 @@ async fn loopback_guard(req: Request<Body>, next: Next) -> Response {
         .headers()
         .get_all(header::ORIGIN)
         .iter()
-        .any(|o| !o.to_str().ok().is_some_and(origin_is_loopback))
+        .any(|o| !o.to_str().is_ok_and(origin_is_loopback))
     {
         return json_err(
             StatusCode::FORBIDDEN,
@@ -121,8 +127,7 @@ async fn loopback_guard(req: Request<Body>, next: Next) -> Response {
     }
     if req.headers().get_all("sec-fetch-site").iter().any(|v| {
         !v.to_str()
-            .ok()
-            .is_some_and(|s| matches!(s, "same-origin" | "same-site" | "none"))
+            .is_ok_and(|s| matches!(s, "same-origin" | "same-site" | "none"))
     }) {
         return json_err(StatusCode::FORBIDDEN, "forbidden cross-site request");
     }
@@ -159,8 +164,12 @@ pub async fn serve_listener(
         "control & SSE API listening on http://{}",
         listener.local_addr()?
     );
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(async move { cancel.cancelled().await })
+    axum::serve(listener, build_router(state.clone()))
+        .with_graceful_shutdown(async move {
+            cancel.cancelled().await;
+            state.stop.cancel();
+            state.bus.set_stage("shutting_down"); // Wake idle SSE streams.
+        })
         .await?;
     Ok(())
 }
@@ -173,12 +182,15 @@ async fn sse_events(
             .event("snapshot")
             .data(serde_json::to_string(&s).ok()?)))
     });
-    let updates = BroadcastStream::new(st.bus.subscribe()).filter_map(|m| {
+    let updates = BroadcastStream::new(st.bus.subscribe_events()).filter_map(|m| {
         Some(Ok(Event::default()
             .event("task_event")
             .data(serde_json::to_string(&m.ok()?).ok()?)))
     });
-    Sse::new(snaps.merge(updates)).keep_alive(
+    let stream = snaps
+        .merge(updates)
+        .take_while(move |_| !st.stop.is_cancelled());
+    Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
@@ -197,7 +209,7 @@ async fn trigger_check(State(st): State<Arc<ApiState>>) -> Response {
     };
     match report {
         Ok(r) => (StatusCode::OK, Json(serde_json::json!(r))).into_response(),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
 }
 
@@ -209,36 +221,41 @@ struct DetectReq {
 async fn api_detect_ns(Json(req): Json<DetectReq>) -> Response {
     match detect_provider_by_ns(&req.domain).await {
         Ok(r) => (StatusCode::OK, Json(serde_json::json!(r))).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, format!("{e:#}")),
     }
 }
 
 async fn get_config(State(st): State<Arc<ApiState>>) -> impl IntoResponse {
     let existing = st.cfg.read().unwrap().clone();
+    let restart_required = st.daemon_mode
+        && existing
+            .as_ref()
+            .is_some_and(|c| c.api_bind.trim() != st.startup_bind);
     Json(
-        serde_json::json!({ "exists": existing.is_some(), "daemon_mode": st.daemon_mode, "config": existing.unwrap_or_default().redacted() }),
+        serde_json::json!({ "exists": existing.is_some(), "daemon_mode": st.daemon_mode, "restart_required": restart_required, "config": existing.unwrap_or_default().redacted() }),
     )
 }
 
 fn merge_json(base: &mut serde_json::Value, patch: serde_json::Value) {
-    if let (serde_json::Value::Object(b), serde_json::Value::Object(p)) = (&mut *base, &patch) {
-        for (k, v) in p {
-            match b.get_mut(k) {
-                Some(ex)
-                    if ex.is_object()
-                        && v.is_object()
-                        && ex.get("provider") == v.get("provider")
-                        && ex.get("mode") == v.get("mode") =>
-                {
-                    merge_json(ex, v.clone());
-                }
-                _ => {
-                    b.insert(k.clone(), v.clone());
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                match b.get_mut(&k) {
+                    Some(ex)
+                        if ex.is_object()
+                            && v.is_object()
+                            && ex.get("provider") == v.get("provider")
+                            && ex.get("mode") == v.get("mode") =>
+                    {
+                        merge_json(ex, v);
+                    }
+                    _ => {
+                        b.insert(k, v);
+                    }
                 }
             }
         }
-    } else {
-        *base = patch;
+        (base, patch) => *base = patch,
     }
 }
 
@@ -262,17 +279,31 @@ async fn save_config(
     if let (Some(dns), Some(old)) = (&mut cfg.dns, prev.as_ref().and_then(|c| c.dns.as_ref())) {
         dns.preserve_blank_secrets(old);
     }
+    let prepared = match &st.runtime {
+        Some(rt) => match rt.prepare(&cfg) {
+            Ok(deps) => Some((rt, deps)),
+            // Provider validation can wrap errors containing credential details.
+            Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
     if let Err(e) = cfg.save(&st.config_path) {
-        return json_err(StatusCode::BAD_REQUEST, e.to_string());
+        let message = if e.is::<std::io::Error>() {
+            format!("{e:#}")
+        } else {
+            e.to_string()
+        };
+        return json_err(StatusCode::BAD_REQUEST, message);
     }
     *st.cfg.write().unwrap() = Some(cfg.clone());
-    let applied = if let Some(rt) = &st.runtime {
-        if let Err(e) = rt.apply_validated(cfg).await {
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
-        true
-    } else {
-        false
-    };
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true, "path": st.config_path, "applied": applied, "restart_required": st.daemon_mode && !applied }))).into_response()
+    let applied = prepared.is_some();
+    let restart_required = st.daemon_mode && (!applied || cfg.api_bind != st.startup_bind);
+    if let Some((rt, deps)) = prepared {
+        rt.start_prepared(cfg, deps).await;
+    }
+    Json(serde_json::json!({
+        "ok": true, "path": st.config_path, "applied": applied,
+        "restart_required": restart_required, "stage": st.bus.snapshot().stage
+    }))
+    .into_response()
 }

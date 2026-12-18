@@ -3,30 +3,34 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use backon::{ConstantBuilder, ExponentialBuilder, Retryable};
 use base64::Engine;
 use dns_update::providers::route53::Route53Config;
-use dns_update::{DnsRecord, DnsRecordType, DnsUpdater, TsigAlgorithm};
+use dns_update::{DnsRecord, DnsRecordType, DnsUpdater, Error as DnsError, TsigAlgorithm};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{
-    LookupIpStrategy, NameServerConfigGroup, ResolveHosts, ResolverConfig, ResolverOpts,
+    LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
     ServerOrderingStrategy,
 };
-use hickory_resolver::name_server::TokioConnectionProvider;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::RData;
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::config::{
     DnsProviderConfig, DnsProviderId, TimingConfig, match_provider_by_ns_hosts, strip_wildcard,
+    validate_domain,
 };
-use crate::state::{EventBus, EventLevel, TaskStatus, WorkerId};
+use crate::events::{EventBus, EventLevel, WorkerId, WorkerReporter};
 use crate::workers::BoxFuture;
 use crate::workers::network::IpChangeEvent;
 
 const LIVE_PROPAGATION_SETTLE: Duration = Duration::from_secs(2);
+const DNS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 static PUBLIC_RESOLVER: LazyLock<TokioResolver> = LazyLock::new(public_resolver);
 
 pub trait DnsClient: Send + Sync {
@@ -88,18 +92,16 @@ impl DnsProviderClient {
 }
 
 pub fn public_resolver_config() -> ResolverConfig {
-    let ips = [
+    let servers = [
         Ipv4Addr::new(223, 5, 5, 5),
         Ipv4Addr::new(119, 29, 29, 29),
         Ipv4Addr::new(1, 1, 1, 1),
         Ipv4Addr::new(8, 8, 8, 8),
     ]
-    .map(IpAddr::V4);
-    ResolverConfig::from_parts(
-        None,
-        vec![],
-        NameServerConfigGroup::from_ips_clear(&ips, 53, true),
-    )
+    .into_iter()
+    .map(|ip| NameServerConfig::udp_and_tcp(IpAddr::V4(ip)))
+    .collect();
+    ResolverConfig::from_name_servers(servers)
 }
 
 pub fn public_resolver_opts() -> ResolverOpts {
@@ -114,9 +116,10 @@ pub fn public_resolver_opts() -> ResolverOpts {
 }
 
 pub fn public_resolver() -> TokioResolver {
-    TokioResolver::builder_with_config(public_resolver_config(), TokioConnectionProvider::default())
+    TokioResolver::builder_with_config(public_resolver_config(), TokioRuntimeProvider::default())
         .with_options(public_resolver_opts())
         .build()
+        .expect("static public DNS resolver config")
 }
 
 fn ensure_fqdn(name: &str) -> String {
@@ -145,7 +148,7 @@ pub(crate) fn parse_rfc2136_tsig<'a>(
         "hmac-sha512" => TsigAlgorithm::HmacSha512,
         "hmac-sha384" => TsigAlgorithm::HmacSha384,
         "hmac-sha1" => TsigAlgorithm::HmacSha1,
-        other => anyhow::bail!("unsupported RFC 2136 TSIG algorithm: {other:?}"),
+        other => bail!("unsupported RFC 2136 TSIG algorithm: {other:?}"),
     };
     Ok((srv, name, key_bytes, alg))
 }
@@ -197,7 +200,7 @@ pub fn build_dns_updater(cfg: &DnsProviderConfig) -> Result<DnsUpdater> {
             DnsUpdater::new_rfc2136_tsig(srv, name, key_bytes, alg)
         }
     }
-    .map_err(|e| anyhow!("init dns-update provider failed: {e:?}"))
+    .with_context(|| format!("initialize {:?} DNS provider", cfg.id()))
 }
 
 impl DnsClient for DnsProviderClient {
@@ -212,8 +215,7 @@ impl DnsClient for DnsProviderClient {
         Box::pin(async move {
             self.updater
                 .set_rrset(name.as_str(), ty, ttl, records, origin.as_str())
-                .await
-                .map_err(|e| anyhow!("{e:?}"))?;
+                .await?;
             *self.last_write.lock().await = Some(Instant::now());
             Ok(())
         })
@@ -229,8 +231,7 @@ impl DnsClient for DnsProviderClient {
         Box::pin(async move {
             self.updater
                 .add_to_rrset(name.as_str(), ty, ttl, records, origin.as_str())
-                .await
-                .map_err(|e| anyhow!("{e:?}"))?;
+                .await?;
             *self.last_write.lock().await = Some(Instant::now());
             Ok(())
         })
@@ -245,8 +246,8 @@ impl DnsClient for DnsProviderClient {
         Box::pin(async move {
             self.updater
                 .remove_from_rrset(name.as_str(), ty, records, origin.as_str())
-                .await
-                .map_err(|e| anyhow!("{e:?}"))
+                .await?;
+            Ok(())
         })
     }
     fn lookup_txt(&self, fqdn: String) -> BoxFuture<'_, Result<Vec<String>>> {
@@ -255,12 +256,16 @@ impl DnsClient for DnsProviderClient {
             Ok(PUBLIC_RESOLVER
                 .txt_lookup(ensure_fqdn(&fqdn))
                 .await?
+                .answers()
                 .iter()
-                .map(|r| {
-                    r.txt_data()
-                        .iter()
-                        .map(|b| String::from_utf8_lossy(b))
-                        .collect()
+                .filter_map(|rec| match &rec.data {
+                    RData::TXT(txt) => Some(
+                        txt.txt_data
+                            .iter()
+                            .map(|b| String::from_utf8_lossy(b))
+                            .collect(),
+                    ),
+                    _ => None,
                 })
                 .collect())
         })
@@ -297,13 +302,18 @@ pub struct DnsHostDetection {
 }
 
 pub async fn detect_provider_by_ns(domain: &str) -> Result<DnsHostDetection> {
+    validate_domain(domain)?;
     let zone = zone_origin(domain);
     let ns_hosts: Vec<String> = PUBLIC_RESOLVER
         .ns_lookup(format!("{zone}."))
         .await
         .with_context(|| format!("NS lookup failed for {zone}"))?
+        .answers()
         .iter()
-        .map(ToString::to_string)
+        .filter_map(|rec| match &rec.data {
+            RData::NS(ns) => Some(ns.to_string()),
+            _ => None,
+        })
         .collect();
     Ok(DnsHostDetection {
         domain: domain.into(),
@@ -321,18 +331,29 @@ struct CachedIps {
 
 /// Worker 2: Serialized DNS writer (DDNS + DNS-01 TXT) & propagation checker.
 pub struct DnsWorker {
+    pub(crate) tracker: TaskTracker,
     backend: Option<Arc<dyn DnsClient>>,
     timing: TimingConfig,
-    bus: EventBus,
+    reporter: WorkerReporter,
     write_lock: Mutex<HashMap<String, CachedIps>>,
 }
 
 impl DnsWorker {
     pub fn new(backend: Option<Arc<dyn DnsClient>>, timing: TimingConfig, bus: EventBus) -> Self {
+        Self::with_tracker(backend, timing, bus, TaskTracker::new())
+    }
+
+    pub(crate) fn with_tracker(
+        backend: Option<Arc<dyn DnsClient>>,
+        timing: TimingConfig,
+        bus: EventBus,
+        tracker: TaskTracker,
+    ) -> Self {
         Self {
+            tracker,
             backend,
             timing,
-            bus,
+            reporter: bus.reporter(WorkerId::Dns),
             write_lock: Mutex::new(HashMap::new()),
         }
     }
@@ -342,9 +363,7 @@ impl DnsWorker {
     }
 
     fn require_backend(&self) -> Result<&Arc<dyn DnsClient>> {
-        self.backend
-            .as_ref()
-            .ok_or_else(|| anyhow!("no DNS provider configured"))
+        self.backend.as_ref().context("no DNS provider configured")
     }
 
     pub async fn sync_domains(
@@ -368,33 +387,33 @@ impl DnsWorker {
                 .await
             {
                 Ok(c) => any_changed |= c,
-                Err(e) => errs.push(format!("{domain} A: {e}")),
+                Err(e) => errs.push((format!("{domain} A"), e)),
             }
             match self
                 .sync_record(backend, domain, &origin, &mut last.v6, ipv6, force)
                 .await
             {
                 Ok(c) => any_changed |= c,
-                Err(e) => errs.push(format!("{domain} AAAA: {e}")),
+                Err(e) => errs.push((format!("{domain} AAAA"), e)),
             }
         }
-        if !errs.is_empty() {
-            let msg = errs.join("; ");
-            self.bus.update_task(
-                WorkerId::Dns,
-                TaskStatus::Error,
-                "DDNS update failed",
-                Some(msg.clone()),
-            );
-            return Err(anyhow!(msg));
+        if let Some((record, cause)) = errs.pop() {
+            // Keep the last provider error as the source, in report order.
+            let context = errs
+                .into_iter()
+                .map(|(name, e)| format!("{name}: {e:#}"))
+                .chain(std::iter::once(record))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let error = cause.context(context);
+            self.reporter.error("DDNS update failed", &error);
+            return Err(error);
         }
         if any_changed {
-            self.bus.update_task(
-                WorkerId::Dns,
-                TaskStatus::Ready,
-                format!("synced {} (v4={ipv4:?}, v6={ipv6:?})", domains.join(", ")),
-                None,
-            );
+            self.reporter.ready(format!(
+                "synced {} (v4={ipv4:?}, v6={ipv6:?})",
+                domains.join(", ")
+            ));
         }
         Ok(())
     }
@@ -416,12 +435,8 @@ impl DnsWorker {
             IpAddr::V4(v4) => (DnsRecordType::A, DnsRecord::A(v4)),
             IpAddr::V6(v6) => (DnsRecordType::AAAA, DnsRecord::AAAA(v6)),
         };
-        self.bus.update_task(
-            WorkerId::Dns,
-            TaskStatus::Running,
-            format!("updating {ty:?} {domain} -> {addr}"),
-            None,
-        );
+        self.reporter
+            .running(format!("updating {ty:?} {domain} -> {addr}"));
         retry(|| {
             backend.set_rrset(
                 domain.into(),
@@ -456,9 +471,12 @@ impl DnsWorker {
                 backend.remove_from_rrset(fqdn.into(), DnsRecordType::TXT, recs, origin.clone())
             }
         })
-        .await?;
-        self.bus.emit(
-            WorkerId::Dns,
+        .await
+        .with_context(|| {
+            let action = if add { "add" } else { "remove" };
+            format!("{action} TXT {fqdn}")
+        })?;
+        self.reporter.emit(
             EventLevel::Info,
             "dns",
             format!("{} TXT {fqdn}", if add { "added" } else { "cleaned" }),
@@ -473,8 +491,9 @@ impl DnsWorker {
                 ensure!(
                     backend
                         .lookup_txt(fqdn.into())
-                        .await
-                        .is_ok_and(|r| r.iter().any(|x| x == expected)),
+                        .await?
+                        .iter()
+                        .any(|x| x == expected),
                     "TXT not yet propagated"
                 );
                 Ok(())
@@ -489,10 +508,7 @@ impl DnsWorker {
         self.poll_dns(
             || async {
                 ensure!(
-                    backend
-                        .lookup_ips(domain.into())
-                        .await
-                        .is_ok_and(|ips| ips.contains(&expected)),
+                    backend.lookup_ips(domain.into()).await?.contains(&expected),
                     "A/AAAA not yet propagated"
                 );
                 Ok(())
@@ -512,7 +528,7 @@ impl DnsWorker {
             .without_max_times();
         tokio::time::timeout(self.timing.dns_poll_timeout(), check.retry(backoff))
             .await
-            .map_err(|_| anyhow!(timeout_msg))?
+            .context(timeout_msg)?
     }
 
     pub async fn run_ddns_loop(
@@ -521,46 +537,58 @@ impl DnsWorker {
         mut ip_rx: watch::Receiver<Option<IpChangeEvent>>,
         cancel: CancellationToken,
     ) {
-        if !self.is_configured() {
-            self.bus.update_task(
-                WorkerId::Dns,
-                TaskStatus::Idle,
-                "disabled (no DNS key)",
-                None,
-            );
-            cancel.cancelled().await;
-            return;
-        }
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 res = ip_rx.changed() => {
                     if res.is_err() { break; }
-                    let ev = ip_rx.borrow().clone();
+                    let ev = *ip_rx.borrow();
                     if let Some(ev) = ev { let _ = self.sync_domains(&domains, ev.ipv4, ev.ipv6, false).await; }
                 }
             }
         }
-        self.bus
-            .update_task(WorkerId::Dns, TaskStatus::Idle, "stopped", None);
+        self.reporter.idle("stopped");
     }
 }
 
-async fn retry<'a, F: FnMut() -> BoxFuture<'a, Result<()>>>(op: F) -> Result<()> {
+fn should_retry(error: &anyhow::Error) -> bool {
+    if let Some(cause) = error.downcast_ref::<DnsError>() {
+        return !matches!(
+            cause,
+            DnsError::Unauthorized
+                | DnsError::BadRequest
+                | DnsError::InvalidRegion
+                | DnsError::Unsupported(_)
+        );
+    }
+    // Custom DnsClient implementations may still return the old string errors.
+    let Some(message) = error
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| error.downcast_ref::<String>().map(String::as_str))
+    else {
+        return true;
+    };
+    !matches!(message, "Unauthorized" | "BadRequest" | "InvalidRegion")
+        && !message.starts_with("Unsupported(")
+}
+
+async fn retry<'a, F: Fn() -> BoxFuture<'a, Result<()>>>(op: F) -> Result<()> {
     let backoff = ExponentialBuilder::new()
         .with_min_delay(Duration::from_millis(200))
         .with_max_delay(Duration::from_secs(2))
         .with_max_times(3)
         .with_jitter();
-    op.retry(backoff)
-        .when(|e| {
-            !matches!(
-                e.to_string().as_str(),
-                "Unauthorized" | "BadRequest" | "InvalidRegion"
-            ) && !e.to_string().starts_with("Unsupported(")
-        })
+    let attempt = || async {
+        tokio::time::timeout(DNS_WRITE_TIMEOUT, op())
+            .await
+            .context("DNS write timed out")?
+    };
+    attempt
+        .retry(backoff)
+        .when(should_retry)
         .notify(
-            |err, dur| tracing::warn!(error = %err, delay = ?dur, "DNS operation failed; retrying"),
+            |err, dur| tracing::warn!(error = %format_args!("{err:#}"), delay = ?dur, "DNS operation failed; retrying"),
         )
         .await
 }

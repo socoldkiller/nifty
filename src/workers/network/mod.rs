@@ -5,17 +5,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, bail, ensure};
 use stunclient::StunClient;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, IpProtocol, TimingConfig, UpnpConfig};
-use crate::state::{
-    EventBus, EventLevel, IpSample, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus,
-    TaskStatus, WorkerId,
-};
+use crate::events::{EventBus, EventLevel, TaskStatus, WorkerId, WorkerReporter};
+use crate::state::{IpSample, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus};
 use crate::workers::BoxFuture;
 pub use mapper::{
     ChainedPortMapper, GatewayInfo, NatPmpPortMapper, PortMapper, RouterPortRule, UpnpPortMapper,
@@ -47,7 +46,8 @@ impl DefaultIpProber {
             http: reqwest::Client::builder()
                 .no_proxy()
                 .user_agent("certpilot/0.1")
-                .build()?,
+                .build()
+                .context("initialize HTTP IP probe client")?,
         })
     }
 }
@@ -74,51 +74,56 @@ impl PublicIpProber for DefaultIpProber {
             IpProbeSamples {
                 lan_ip,
                 local_global_v6,
-                stun_v4: vec![("stun:miwifi".into(), s1), ("stun:cloudflare".into(), s2)],
-                http_v4: vec![("http:4.ipw.cn".into(), h1), ("http:cf-trace".into(), h2)],
-                http_v6: vec![("http:6.ipw.cn".into(), h6)],
+                stun_v4: vec![sample("stun:miwifi", s1), sample("stun:cloudflare", s2)],
+                http_v4: vec![sample("http:4.ipw.cn", h1), sample("http:cf-trace", h2)],
+                http_v6: vec![sample("http:6.ipw.cn", h6)],
             }
         })
     }
 }
 
-async fn probe_stun(server: &str, timeout: Duration) -> Result<Ipv4Addr, String> {
+fn sample<T>(source: &str, result: Result<T>) -> (String, Result<T, String>) {
+    (source.into(), result.map_err(|e| format!("{e:#}")))
+}
+
+async fn probe_stun(server: &str, timeout: Duration) -> Result<Ipv4Addr> {
     let addr = tokio::time::timeout(timeout, tokio::net::lookup_host(server))
         .await
-        .map_err(|_| "dns timeout".to_string())?
-        .map_err(|e| e.to_string())?
+        .context("dns timeout")?
+        .with_context(|| format!("resolve STUN server {server}"))?
         .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| "no IPv4 STUN addr".to_string())?;
+        .context("no IPv4 STUN addr")?;
     let udp = UdpSocket::bind("0.0.0.0:0")
         .await
-        .map_err(|e| e.to_string())?;
+        .context("bind STUN socket")?;
     let mut c = StunClient::new(addr);
     c.set_timeout(timeout.min(Duration::from_secs(3)));
     c.set_retry_interval(Duration::from_millis(800));
-    match tokio::time::timeout(timeout, c.query_external_address_async(&udp)).await {
-        Ok(Ok(SocketAddr::V4(v4))) => Ok(*v4.ip()),
-        Ok(Ok(SocketAddr::V6(_))) => Err("unexpected IPv6 STUN reply".into()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("stun timeout".into()),
+    match tokio::time::timeout(timeout, c.query_external_address_async(&udp))
+        .await
+        .context("stun timeout")?
+        .context("query STUN address")?
+    {
+        SocketAddr::V4(v4) => Ok(*v4.ip()),
+        SocketAddr::V6(_) => bail!("unexpected IPv6 STUN reply"),
     }
 }
 
-async fn probe_http<T: std::str::FromStr>(
+async fn probe_http<T: std::str::FromStr<Err = std::net::AddrParseError>>(
     client: &reqwest::Client,
     url: &str,
     cf_trace: bool,
     timeout: Duration,
-) -> Result<T, String> {
+) -> Result<T> {
     let text = client
         .get(url)
         .timeout(timeout)
         .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?
+        .await?
+        .error_for_status()?
         .text()
         .await
-        .map_err(|e| e.to_string())?;
+        .context("read IP probe response")?;
     let raw = if cf_trace {
         text.lines()
             .find_map(|l| l.strip_prefix("ip="))
@@ -128,26 +133,12 @@ async fn probe_http<T: std::str::FromStr>(
         text.trim()
     };
     raw.parse::<T>()
-        .map_err(|_| format!("invalid IP payload: {raw}"))
+        .with_context(|| format!("invalid IP payload: {raw}"))
 }
 
 pub fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let special = match ip.octets() {
-        [0, ..]
-        | [100, 64..=127, ..]
-        | [192, 0, 0 | 2, _]
-        | [198, 51, 100, _]
-        | [203, 0, 113, _]
-        | [240..=255, ..] => true,
-        _ => mapper::is_fake_ip_v4(ip),
-    };
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-        || special)
+    // DDNS also excludes multicast and the two anycast exceptions in 192.0.0.0/24.
+    ip.is_global() && !ip.is_multicast() && !matches!(ip.octets(), [192, 0, 0, _])
 }
 
 pub fn is_public_v6(ip: Ipv6Addr) -> bool {
@@ -277,7 +268,7 @@ pub fn evaluate_public_ip(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpChangeEvent {
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
@@ -287,22 +278,24 @@ pub struct IpChangeEvent {
 /// Prefer awaiting [`Self::release`]; dropping without releasing spawns best-effort async cleanup.
 pub struct TempPort80Lease {
     net: Option<Arc<NetworkWorker>>,
+    business_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
     ext_port: u16,
-    lan_ip: IpAddr,
+    temporary: SocketAddr,
     restore: Option<RouterPortRule>,
     restore_biz_local: Option<u16>,
 }
 
 impl TempPort80Lease {
     pub async fn release(mut self) {
-        if let Some(net) = self.net.take() {
+        if let Some(net) = &self.net {
             net.release_lease_inner(
                 self.ext_port,
-                self.lan_ip,
-                self.restore.take(),
+                self.temporary,
+                self.restore.clone(),
                 self.restore_biz_local,
             )
             .await;
+            self.net = None;
         }
     }
 }
@@ -312,15 +305,18 @@ impl Drop for TempPort80Lease {
         if let Some(net) = self.net.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let (ext, lan, restore, biz) = (
+            let (ext, target, restore, biz) = (
                 self.ext_port,
-                self.lan_ip,
+                self.temporary,
                 self.restore.take(),
                 self.restore_biz_local,
             );
-            handle.spawn(async move {
-                net.release_lease_inner(ext, lan, restore, biz).await;
-            });
+            let lock = self.business_lock.take();
+            let tracker = net.tracker.clone();
+            handle.spawn(tracker.track_future(async move {
+                let _lock = lock;
+                net.release_lease_inner(ext, target, restore, biz).await;
+            }));
         }
     }
 }
@@ -344,10 +340,45 @@ struct NetState {
     maps: BTreeMap<(IpProtocol, u16), ManagedMap>,
     lan_ip: Option<IpAddr>,
     gateway_ip: Option<Ipv4Addr>,
-    last_ips: Option<IpChangeEvent>,
+    last_ddns_targets: Option<IpChangeEvent>,
+    last_check: Option<NetworkReport>,
+}
+
+struct CheckUpdate {
+    ddns_targets: Option<IpChangeEvent>,
+    mapping_errors: Vec<String>,
+    should_rebind: bool,
 }
 
 impl NetState {
+    fn record_probe(&mut self, report: &NetworkReport) -> CheckUpdate {
+        let egress = &report.egress;
+        let ddns_targets = egress
+            .ddns_targets()
+            .map(|(ipv4, ipv6)| IpChangeEvent { ipv4, ipv6 });
+
+        // A missing observation must not erase the last known address.
+        let previous_lan = self.lan_ip;
+        let previous_targets = self.last_ddns_targets;
+        self.lan_ip = egress.lan_ip.or(previous_lan);
+        self.gateway_ip = egress.gateway_ip.or(self.gateway_ip);
+        self.last_ddns_targets = ddns_targets.or(previous_targets);
+
+        // The first LAN address sets a baseline. The first DDNS targets count as a change.
+        let lan_changed = previous_lan.is_some() && previous_lan != self.lan_ip;
+        let targets_changed = previous_targets != self.last_ddns_targets;
+        let mapping_errors = self.mapping_errors();
+        let retry_failed_mappings = report.upnp_available && !mapping_errors.is_empty();
+        let should_rebind =
+            !self.maps.is_empty() && (lan_changed || targets_changed || retry_failed_mappings);
+
+        CheckUpdate {
+            ddns_targets,
+            mapping_errors,
+            should_rebind,
+        }
+    }
+
     fn confirmed_ports(&self) -> Vec<MappedPort> {
         self.maps
             .iter()
@@ -360,7 +391,7 @@ impl NetState {
             .collect()
     }
 
-    fn failed_errors(&self) -> Vec<String> {
+    fn mapping_errors(&self) -> Vec<String> {
         self.maps
             .values()
             .filter_map(|m| match &m.status {
@@ -373,13 +404,16 @@ impl NetState {
 
 /// Worker 1: Home-broadband egress IP cross-checker + UPnP/NAT-PMP/PCP port mapper & lease keeper.
 pub struct NetworkWorker {
+    pub(crate) tracker: TaskTracker,
     upnp: UpnpConfig,
     timing: TimingConfig,
     mapper: Arc<dyn PortMapper>,
     prober: Arc<dyn PublicIpProber>,
     bus: EventBus,
+    reporter: WorkerReporter,
     ip_tx: watch::Sender<Option<IpChangeEvent>>,
     state: Mutex<NetState>,
+    business_lock: Arc<Mutex<()>>,
 }
 
 impl NetworkWorker {
@@ -391,13 +425,16 @@ impl NetworkWorker {
         bus: EventBus,
     ) -> Self {
         Self {
+            tracker: TaskTracker::new(),
             upnp,
             timing,
             mapper,
             prober,
+            reporter: bus.reporter(WorkerId::Network),
             bus,
             ip_tx: watch::channel(None).0,
             state: Mutex::default(),
+            business_lock: Arc::default(),
         }
     }
 
@@ -419,10 +456,12 @@ impl NetworkWorker {
         if let Some(ip) = cached_lan.filter(|ip| mapper::is_usable_lan_ip(*ip)) {
             return Ok(ip);
         }
-        local_ip_address::local_ip()
-            .ok()
-            .filter(|ip| mapper::is_usable_lan_ip(*ip))
-            .ok_or_else(|| anyhow!("cannot determine non-loopback LAN IP for port mapping"))
+        let ip = local_ip_address::local_ip().context("determine LAN IP for port mapping")?;
+        ensure!(
+            mapper::is_usable_lan_ip(ip),
+            "cannot determine non-loopback LAN IP for port mapping"
+        );
+        Ok(ip)
     }
 
     async fn sync_mapped_ports(&self) {
@@ -462,22 +501,33 @@ impl NetworkWorker {
         target: SocketAddr,
         lease: u32,
         desc: &str,
-        retry_replace: bool,
+        replace: Option<(SocketAddr, &str)>,
     ) -> Result<()> {
         match self.mapper.add_port(proto, ext, target, lease, desc).await {
             Ok(()) => {}
-            Err(e) if retry_replace => {
-                let _ = self.mapper.remove_port(proto, ext).await;
+            Err(e) if matches!(e.downcast_ref(), Some(igd_next::AddPortError::PortInUse)) => {
+                let current = self.mapper.find_port_mapping(proto, ext).await;
+                if !replace
+                    .zip(current)
+                    .is_some_and(|((addr, name), rule)| rule.matches(addr, name))
+                {
+                    return Err(e);
+                }
+                self.mapper.remove_port(proto, ext).await?;
                 self.mapper
                     .add_port(proto, ext, target, lease, desc)
                     .await
-                    .map_err(|e2| anyhow!("{e}; retry after remove failed: {e2}"))?;
+                    .with_context(|| format!("{e:#}; retry after remove failed"))?;
             }
             Err(e) => return Err(e),
         }
         if let Some(actual) = self.mapper.find_port_mapping(proto, ext).await {
             let actual_ip = actual.internal_client.trim().parse::<IpAddr>().ok();
             if actual_ip != Some(target.ip()) || actual.internal_port != target.port() {
+                if actual_ip == Some(target.ip()) && actual.description == desc && replace.is_none()
+                {
+                    self.mapper.remove_port(proto, ext).await?;
+                }
                 bail!(
                     "UPnP {proto} {ext} points to {}:{} instead of {target}",
                     actual.internal_client,
@@ -488,84 +538,72 @@ impl NetworkWorker {
         Ok(())
     }
 
+    pub(crate) async fn last_check(&self) -> Option<NetworkReport> {
+        self.state.lock().await.last_check.clone()
+    }
+
     pub async fn check_now(&self) -> NetworkReport {
-        self.bus.update_task(
-            WorkerId::Network,
-            TaskStatus::Running,
-            "checking egress & UPnP",
-            None,
-        );
-        let confirmed = self.state.lock().await.confirmed_ports();
-        let report = perform_check(
+        {
+            let st = self.state.lock().await;
+            if self.tracker.is_closed()
+                && let Some(report) = &st.last_check
+            {
+                return report.clone();
+            }
+            self.reporter.running("checking egress & UPnP");
+        }
+        let mut report = perform_check(
             self.upnp.enabled,
             &self.timing,
             &*self.mapper,
             &*self.prober,
-            confirmed,
+            Vec::new(),
         )
         .await;
-        let cur_ips = report
-            .egress
-            .ddns_targets()
-            .map(|(ipv4, ipv6)| IpChangeEvent { ipv4, ipv6 });
-
-        let (should_rebind, pending_errs) = {
+        // Shutdown waits for side effects, never for an outstanding manual probe.
+        let _commit = self.tracker.token();
+        let update = {
             let mut st = self.state.lock().await;
-            let lan_changed = st.lan_ip.is_some()
-                && report.egress.lan_ip.is_some()
-                && st.lan_ip != report.egress.lan_ip;
-            let ips_changed = cur_ips.is_some() && st.last_ips != cur_ips;
-            if report.egress.lan_ip.is_some() {
-                st.lan_ip = report.egress.lan_ip;
+            if self.tracker.is_closed() {
+                return report;
             }
-            if report.egress.gateway_ip.is_some() {
-                st.gateway_ip = report.egress.gateway_ip;
-            }
-            if let Some(ref cur) = cur_ips {
-                st.last_ips = Some(cur.clone());
-            }
-            let errs = st.failed_errors();
-            (
-                !st.maps.is_empty()
-                    && (lan_changed || ips_changed || (report.upnp_available && !errs.is_empty())),
-                errs,
-            )
+            report.mapped_ports = st.confirmed_ports();
+            st.record_probe(&report)
         };
+        self.publish_check(&report, update.mapping_errors);
 
-        let egress_status = match report.egress.verdict {
+        if update.should_rebind {
+            self.map_business_port_best_effort().await;
+            report.mapped_ports = self.state.lock().await.confirmed_ports();
+        }
+        self.state.lock().await.last_check = Some(report.clone());
+
+        // Even unchanged targets let DDNS retry a previous failed write.
+        if let Some(targets) = update.ddns_targets {
+            let _ = self.ip_tx.send(Some(targets));
+        }
+        report
+    }
+
+    fn publish_check(&self, report: &NetworkReport, mapping_errors: Vec<String>) {
+        let mut summary = public_ip_summary(&report.egress);
+        let status = match report.egress.verdict {
+            PublicIpStatus::Verified if !mapping_errors.is_empty() => {
+                summary.push_str(" (UPnP pending)");
+                TaskStatus::Degraded
+            }
             PublicIpStatus::Verified => TaskStatus::Ready,
             PublicIpStatus::ProxyInterference => TaskStatus::Degraded,
             _ => TaskStatus::Error,
         };
-        let status = if egress_status == TaskStatus::Ready && !pending_errs.is_empty() {
-            TaskStatus::Degraded
-        } else {
-            egress_status
-        };
         let mut errs = Vec::new();
-        if egress_status != TaskStatus::Ready && !report.egress.advice.is_empty() {
+        if report.egress.verdict != PublicIpStatus::Verified && !report.egress.advice.is_empty() {
             errs.push(report.egress.advice.join("; "));
         }
-        errs.extend(pending_errs);
-        let suffix = if status == TaskStatus::Degraded && egress_status == TaskStatus::Ready {
-            " (UPnP pending)"
-        } else {
-            ""
-        };
+        errs.extend(mapping_errors);
         self.bus.set_check(report.clone());
-        self.bus.update_task(
-            WorkerId::Network,
-            status,
-            format!("{}{suffix}", public_ip_summary(&report.egress)),
-            (!errs.is_empty()).then(|| errs.join("; ")),
-        );
-        if should_rebind {
-            self.rebind_all().await;
-        }
-        if let Some(cur) = cur_ips {
-            let _ = self.ip_tx.send(Some(cur));
-        }
-        report
+        self.reporter
+            .set_status(status, summary, (!errs.is_empty()).then(|| errs.join("; ")));
     }
 
     /// Temporarily borrow external TCP `ext_port` -> `lan_ip:local_port` (refuses foreign hosts; snapshots same-host).
@@ -578,6 +616,15 @@ impl NetworkWorker {
         if !self.upnp.enabled {
             return Ok(None);
         }
+        // Only reserve the business mapping when HTTP-01 borrows the same TCP port.
+        let business_lock = if ext_port == self.upnp.external_port
+            && self.upnp.protocol.transports().contains(&IpProtocol::Tcp)
+        {
+            Some(self.business_lock.clone().lock_owned().await)
+        } else {
+            None
+        };
+        ensure!(!self.tracker.is_closed(), "network worker stopped");
         let lan_ip = self.resolve_lan_ip().await?;
         let http01_desc = format!("{}-http01", self.upnp.description);
         let key = (IpProtocol::Tcp, ext_port);
@@ -593,12 +640,8 @@ impl NetworkWorker {
             )
             .await
             .inspect_err(|e| {
-                self.bus.update_task(
-                    WorkerId::Network,
-                    TaskStatus::Error,
-                    format!("UPnP conflict on TCP {ext_port}"),
-                    Some(e.to_string()),
-                )
+                self.reporter
+                    .error(format!("UPnP conflict on TCP {ext_port}"), e)
             })?;
         let restore = match prev {
             Some(p) if p.description != http01_desc => Some(p),
@@ -616,6 +659,14 @@ impl NetworkWorker {
         } else {
             lease_secs
         };
+        let mut borrowed = TempPort80Lease {
+            net: Some(Arc::clone(self)),
+            business_lock,
+            ext_port,
+            temporary: target,
+            restore,
+            restore_biz_local: biz_local,
+        };
         if let Err(e) = self
             .add_port_verified(
                 IpProtocol::Tcp,
@@ -623,58 +674,40 @@ impl NetworkWorker {
                 target,
                 lease,
                 &http01_desc,
-                restore.is_some(),
+                borrowed.restore.as_ref().map(|p| {
+                    (
+                        SocketAddr::new(lan_ip, p.internal_port),
+                        p.description.as_str(),
+                    )
+                }),
             )
             .await
         {
-            if let Some(p) = &restore {
-                let rl = if p.lease_secs == 0 {
-                    0
-                } else {
-                    p.lease_secs.max(60)
-                };
-                let _ = self
-                    .mapper
-                    .add_port(
-                        IpProtocol::Tcp,
-                        ext_port,
-                        SocketAddr::new(lan_ip, p.internal_port),
-                        rl,
-                        &p.description,
-                    )
-                    .await;
+            if borrowed.restore.is_some() {
+                borrowed.release().await;
+            } else {
+                borrowed.net = None;
             }
-            self.bus.update_task(
-                WorkerId::Network,
-                TaskStatus::Error,
-                format!("UPnP map failed for TCP {ext_port}"),
-                Some(e.to_string()),
-            );
+            self.reporter
+                .error(format!("UPnP map failed for TCP {ext_port}"), &e);
             return Err(e);
         }
         if biz_local.is_some() {
             self.state.lock().await.maps.remove(&key);
             self.sync_mapped_ports().await;
         }
-        self.bus.emit(
-            WorkerId::Network,
+        self.reporter.emit(
             EventLevel::Info,
             "upnp",
             format!("mapped ephemeral TCP {ext_port} -> {target}"),
         );
-        Ok(Some(TempPort80Lease {
-            net: Some(Arc::clone(self)),
-            ext_port,
-            lan_ip,
-            restore,
-            restore_biz_local: biz_local,
-        }))
+        Ok(Some(borrowed))
     }
 
     async fn release_lease_inner(
         &self,
         ext_port: u16,
-        lan_ip: IpAddr,
+        temporary: SocketAddr,
         restore: Option<RouterPortRule>,
         restore_biz_local: Option<u16>,
     ) {
@@ -682,10 +715,22 @@ impl NetworkWorker {
             return;
         }
         let key = (IpProtocol::Tcp, ext_port);
+        let lan_ip = temporary.ip();
+        let desc = format!("{}-http01", self.upnp.description);
         let Some(prev) = restore else {
-            let _ = self.mapper.remove_port(IpProtocol::Tcp, ext_port).await;
-            self.bus.emit(
-                WorkerId::Network,
+            if let Some(rule) = self
+                .mapper
+                .find_port_mapping(IpProtocol::Tcp, ext_port)
+                .await
+                && !rule.matches(temporary, &desc)
+            {
+                return;
+            }
+            if let Err(e) = self.mapper.remove_port(IpProtocol::Tcp, ext_port).await {
+                tracing::warn!(ext_port, error = %format_args!("{e:#}"), "temporary mapping cleanup failed");
+                return;
+            }
+            self.reporter.emit(
                 EventLevel::Info,
                 "upnp",
                 format!("removed ephemeral TCP {ext_port}"),
@@ -698,241 +743,139 @@ impl NetworkWorker {
         } else {
             prev.lease_secs.max(60)
         };
-        match self
+        let result = self
             .add_port_verified(
                 IpProtocol::Tcp,
                 ext_port,
                 target,
                 rl,
                 &prev.description,
-                true,
+                Some((temporary, &desc)),
             )
-            .await
-        {
-            Ok(()) => {
-                if let Some(local) = restore_biz_local {
-                    self.state.lock().await.maps.insert(
-                        key,
-                        ManagedMap {
-                            local_port: local,
-                            mapped_ip: Some(lan_ip),
-                            status: MapStatus::Confirmed,
-                        },
-                    );
-                    self.sync_mapped_ports().await;
-                }
-                self.bus.emit(
-                    WorkerId::Network,
-                    EventLevel::Info,
-                    "upnp",
-                    format!("restored TCP {ext_port} -> {target} ({})", prev.description),
-                );
-            }
-            Err(e) => {
-                if let Some(local) = restore_biz_local {
-                    self.state.lock().await.maps.insert(
-                        key,
-                        ManagedMap {
-                            local_port: local,
-                            mapped_ip: None,
-                            status: MapStatus::Failed(format!("TCP {ext_port}: {e}")),
-                        },
-                    );
-                    self.sync_mapped_ports().await;
-                }
-                self.bus.update_task(
-                    WorkerId::Network,
-                    TaskStatus::Degraded,
-                    format!("failed to restore TCP {ext_port} -> {target}"),
-                    Some(e.to_string()),
-                );
-            }
+            .await;
+        if let Some(local_port) = restore_biz_local {
+            let (mapped_ip, status) = match &result {
+                Ok(()) => (Some(lan_ip), MapStatus::Confirmed),
+                Err(e) => (None, MapStatus::Failed(format!("TCP {ext_port}: {e:#}"))),
+            };
+            self.state.lock().await.maps.insert(
+                key,
+                ManagedMap {
+                    local_port,
+                    mapped_ip,
+                    status,
+                },
+            );
+            self.sync_mapped_ports().await;
         }
+        match result {
+            Ok(()) => self.reporter.emit(
+                EventLevel::Info,
+                "upnp",
+                format!("restored TCP {ext_port} -> {target} ({})", prev.description),
+            ),
+            Err(e) => self
+                .reporter
+                .degraded(format!("failed to restore TCP {ext_port} -> {target}"), e),
+        }
+    }
+
+    async fn map_port(
+        &self,
+        proto: IpProtocol,
+        ext: u16,
+        map: &ManagedMap,
+        ip: IpAddr,
+    ) -> Result<()> {
+        self.check_port_owner(proto, ext, ip, map.mapped_ip).await?;
+        let desc = self.upnp.description.as_str();
+        self.add_port_verified(
+            proto,
+            ext,
+            SocketAddr::new(ip, map.local_port),
+            self.upnp.lease_secs,
+            desc,
+            map.mapped_ip
+                .map(|old| (SocketAddr::new(old, map.local_port), desc)),
+        )
+        .await
     }
 
     pub async fn map_business_port_best_effort(&self) {
-        let protos = self.upnp.protocol.transports();
-        if !self.upnp.enabled || protos.is_empty() {
+        let _lock = self.business_lock.lock().await;
+        if !self.upnp.enabled || self.tracker.is_closed() {
             return;
         }
-        let (ext, local) = (self.upnp.external_port, self.upnp.local_port);
-        let targets: Vec<_> = protos.iter().map(|&p| (p, ext, local)).collect();
-        {
-            let mut st = self.state.lock().await;
-            for &(proto, e, l) in &targets {
-                st.maps
-                    .entry((proto, e))
-                    .and_modify(|m| m.local_port = l)
-                    .or_insert(ManagedMap {
-                        local_port: l,
-                        mapped_ip: None,
-                        status: MapStatus::Pending,
-                    });
-            }
-        }
-        self.apply_mappings(&targets, &format!("UPnP map pending for port {ext}"), false)
-            .await;
-    }
-
-    async fn apply_mappings(
-        &self,
-        targets: &[(IpProtocol, u16, u16)],
-        fail_label: &str,
-        recover_ready: bool,
-    ) {
-        if !self.upnp.enabled || targets.is_empty() {
-            return;
-        }
-        let had_failures = !self.state.lock().await.failed_errors().is_empty();
-        let lan_ip = match self.resolve_lan_ip().await {
-            Ok(ip) => ip,
-            Err(e) => {
-                let err_str = e.to_string();
-                {
-                    let mut st = self.state.lock().await;
-                    for &(proto, ext, local) in targets {
-                        st.maps.insert(
-                            (proto, ext),
-                            ManagedMap {
-                                local_port: local,
-                                mapped_ip: None,
-                                status: MapStatus::Failed(format!("{proto} {ext}: {err_str}")),
-                            },
-                        );
-                    }
-                }
-                self.sync_mapped_ports().await;
-                self.bus.update_task(
-                    WorkerId::Network,
-                    TaskStatus::Degraded,
-                    fail_label,
-                    Some(err_str),
-                );
-                return;
-            }
-        };
-        let mut errs = Vec::new();
-        for &(proto, ext, local) in targets {
+        let ext = self.upnp.external_port;
+        let mut recovered = false;
+        let lan = self.resolve_lan_ip().await;
+        for &proto in self.upnp.protocol.transports() {
             let key = (proto, ext);
-            let target = SocketAddr::new(lan_ip, local);
-            let own_prev_ip = self
-                .state
-                .lock()
-                .await
-                .maps
-                .get(&key)
-                .and_then(|m| m.mapped_ip);
-            let step = async {
-                self.check_port_owner(proto, ext, lan_ip, own_prev_ip)
-                    .await?;
-                self.add_port_verified(
-                    proto,
-                    ext,
-                    target,
-                    self.upnp.lease_secs,
-                    &self.upnp.description,
-                    own_prev_ip.is_some(),
-                )
-                .await
-            }
-            .await;
-            match step {
-                Ok(()) => {
-                    let newly = {
-                        let mut st = self.state.lock().await;
-                        let was = st
-                            .maps
-                            .get(&key)
-                            .is_some_and(|m| m.status == MapStatus::Confirmed);
-                        st.maps.insert(
-                            key,
-                            ManagedMap {
-                                local_port: local,
-                                mapped_ip: Some(lan_ip),
-                                status: MapStatus::Confirmed,
-                            },
-                        );
-                        !was
-                    };
-                    if newly {
-                        self.bus.emit(
-                            WorkerId::Network,
+            let prev = self.state.lock().await.maps.get(&key).cloned();
+            let mut map = prev.unwrap_or(ManagedMap {
+                local_port: self.upnp.local_port,
+                mapped_ip: None,
+                status: MapStatus::Pending,
+            });
+            // A failed refresh must retain the last owned target for shutdown.
+            let result = match &lan {
+                Ok(ip) => self
+                    .map_port(proto, ext, &map, *ip)
+                    .await
+                    .map(|()| *ip)
+                    .map_err(|e| format!("{e:#}")),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            match result {
+                Ok(ip) => {
+                    recovered |= matches!(map.status, MapStatus::Failed(_));
+                    if map.status != MapStatus::Confirmed {
+                        let target = SocketAddr::new(ip, map.local_port);
+                        self.reporter.emit(
                             EventLevel::Info,
                             "upnp",
                             format!("mapped {proto} {ext} -> {target}"),
                         );
                     }
+                    map.mapped_ip = Some(ip);
+                    map.status = MapStatus::Confirmed;
                 }
-                Err(e) => {
-                    let msg = format!("{proto} {ext}: {e}");
-                    self.state.lock().await.maps.insert(
-                        key,
-                        ManagedMap {
-                            local_port: local,
-                            mapped_ip: own_prev_ip,
-                            status: MapStatus::Failed(msg.clone()),
-                        },
-                    );
-                    errs.push(msg);
-                }
+                Err(e) => map.status = MapStatus::Failed(format!("{proto} {ext}: {e}")),
             }
+            self.state.lock().await.maps.insert(key, map);
         }
         self.sync_mapped_ports().await;
+        let errs = self.state.lock().await.mapping_errors();
         if !errs.is_empty() {
-            self.bus.update_task(
-                WorkerId::Network,
-                TaskStatus::Degraded,
-                fail_label,
-                Some(errs.join("; ")),
-            );
-        } else if recover_ready
-            && had_failures
-            && self.state.lock().await.failed_errors().is_empty()
+            self.reporter
+                .degraded("UPnP mapping failed", errs.join("; "));
+        } else if recovered
             && let Some(report) = self.bus.snapshot().last_check
             && report.egress.verdict == PublicIpStatus::Verified
         {
-            self.bus.update_task(
-                WorkerId::Network,
-                TaskStatus::Ready,
-                public_ip_summary(&report.egress),
-                None,
-            );
+            self.reporter.ready(public_ip_summary(&report.egress));
         }
-    }
-
-    async fn rebind_all(&self) {
-        if !self.upnp.enabled {
-            return;
-        }
-        let targets: Vec<_> = self
-            .state
-            .lock()
-            .await
-            .maps
-            .iter()
-            .map(|(&(p, e), m)| (p, e, m.local_port))
-            .collect();
-        self.apply_mappings(&targets, "UPnP renewal failed", true)
-            .await;
     }
 
     pub async fn unmap_all(&self) {
-        if !self.upnp.enabled {
-            return;
-        }
+        let _lock = self.business_lock.lock().await;
         let ports: Vec<_> = self
             .state
             .lock()
             .await
             .maps
             .iter()
-            .filter(|(_, m)| m.status == MapStatus::Confirmed)
-            .map(|(&k, _)| k)
+            .filter_map(|(&k, m)| Some((k, m.mapped_ip?, m.local_port)))
             .collect();
         let _ = tokio::time::timeout(
             self.timing.op_timeout().min(Duration::from_secs(3)),
             async {
-                for (proto, p) in ports {
+                for ((proto, p), ip, local) in ports {
+                    if let Some(rule) = self.mapper.find_port_mapping(proto, p).await
+                        && !rule.matches(SocketAddr::new(ip, local), &self.upnp.description)
+                    {
+                        continue;
+                    }
                     let _ = self.mapper.remove_port(proto, p).await;
                 }
             },
@@ -943,15 +886,23 @@ impl NetworkWorker {
     pub async fn run_loop(self: Arc<Self>, cancel: CancellationToken) {
         let ip_iv = Duration::from_secs(self.timing.ip_check_secs.max(1));
         let mut ip_tick = tokio::time::interval_at(tokio::time::Instant::now() + ip_iv, ip_iv);
-        let renew = Duration::from_secs(self.timing.upnp_renew_secs.max(1));
+        let mut renew = Duration::from_secs(self.timing.upnp_renew_secs.max(1));
+        if self.upnp.lease_secs > 0 {
+            renew = renew.min(Duration::from_secs(self.upnp.lease_secs.into()) / 2);
+        }
         let mut upnp_tick = tokio::time::interval_at(tokio::time::Instant::now() + renew, renew);
         ip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         upnp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => { self.unmap_all().await; self.bus.update_task(WorkerId::Network, TaskStatus::Idle, "stopped", None); break; }
+                _ = cancel.cancelled() => {
+                    self.tracker.close();
+                    self.unmap_all().await;
+                    self.reporter.idle("stopped");
+                    break;
+                }
                 _ = ip_tick.tick() => { let _ = self.check_now().await; }
-                _ = upnp_tick.tick(), if self.upnp.enabled => self.rebind_all().await,
+                _ = upnp_tick.tick(), if self.upnp.enabled => self.map_business_port_best_effort().await,
             }
         }
     }
@@ -987,4 +938,76 @@ pub async fn run_one_shot_check(cfg: &Config) -> Result<NetworkReport> {
     let mapper = default_port_mapper(cfg.timing.op_timeout());
     let prober = DefaultIpProber::new()?;
     Ok(perform_check(cfg.upnp.enabled, &cfg.timing, &mapper, &prober, Vec::new()).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_mapping(status: MapStatus) -> NetState {
+        let mut state = NetState::default();
+        state.maps.insert(
+            (IpProtocol::Tcp, 443),
+            ManagedMap {
+                local_port: 443,
+                mapped_ip: None,
+                status,
+            },
+        );
+        state
+    }
+
+    fn empty_probe() -> NetworkReport {
+        NetworkReport {
+            egress: evaluate_public_ip(&GatewayInfo::default(), &IpProbeSamples::default(), true),
+            upnp_available: false,
+            mapped_ports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rebind_on_lan_change_or_first_ddns_targets_but_not_missing_samples() {
+        let mut state = with_mapping(MapStatus::Pending);
+        let mut report = empty_probe();
+        report.egress.lan_ip = Some(Ipv4Addr::new(192, 168, 1, 10).into());
+        report.egress.gateway_ip = Some(Ipv4Addr::new(192, 168, 1, 1));
+        assert!(!state.record_probe(&report).should_rebind);
+
+        report.egress.verdict = PublicIpStatus::Verified;
+        report.egress.selected_ipv4 = Some(Ipv4Addr::new(120, 20, 30, 40));
+        assert!(!NetState::default().record_probe(&report).should_rebind);
+        let first = state.record_probe(&report);
+        assert!(first.should_rebind);
+        assert!(first.ddns_targets.is_some());
+
+        let missed = state.record_probe(&empty_probe());
+        assert!(!missed.should_rebind);
+        assert!(missed.ddns_targets.is_none());
+        assert_eq!(state.lan_ip, report.egress.lan_ip);
+        assert_eq!(state.gateway_ip, report.egress.gateway_ip);
+        assert_eq!(state.last_ddns_targets, first.ddns_targets);
+
+        let unchanged = state.record_probe(&report);
+        assert!(!unchanged.should_rebind);
+        assert_eq!(unchanged.ddns_targets, first.ddns_targets);
+        report.egress.lan_ip = Some(Ipv4Addr::new(192, 168, 1, 11).into());
+        assert!(state.record_probe(&report).should_rebind);
+    }
+
+    #[test]
+    fn retry_failed_mappings_when_gateway_is_available() {
+        let mut state = with_mapping(MapStatus::Failed("port busy".into()));
+        let mut report = empty_probe();
+        let offline = state.record_probe(&report);
+        assert_eq!(offline.mapping_errors, ["port busy"]);
+        assert!(!offline.should_rebind);
+
+        report.upnp_available = true;
+        assert!(state.record_probe(&report).should_rebind);
+        assert!(
+            !with_mapping(MapStatus::Confirmed)
+                .record_probe(&report)
+                .should_rebind
+        );
+    }
 }

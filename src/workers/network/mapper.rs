@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, bail};
 use crab_nat::{
     GatewayAddress, InternetProtocol, MappingFailure, PortMapping as CrabPortMapping,
     PortMappingOptions, PortMappingType, TimeoutConfig as CrabTimeoutConfig, VersionCode,
@@ -17,13 +17,11 @@ use tokio::sync::Mutex;
 use crate::config::IpProtocol;
 use crate::workers::BoxFuture;
 
-pub(super) fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 198 && (o[1] & 0xfe) == 18 // RFC 2544 / Clash & Mihomo fake-ip
-}
-
 pub(super) fn is_usable_lan_ip(ip: IpAddr) -> bool {
-    !ip.is_loopback() && !ip.is_unspecified() && !matches!(ip, IpAddr::V4(v4) if is_fake_ip_v4(v4))
+    // Clash and Mihomo use the IPv4 benchmarking range for fake addresses.
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !matches!(ip, IpAddr::V4(v4) if v4.is_benchmarking())
 }
 
 /// Local IPv4 on the interface routed to `gateway_ip` (avoids VPN/TUN owning default route).
@@ -73,6 +71,14 @@ pub struct RouterPortRule {
     pub description: String,
 }
 
+impl RouterPortRule {
+    pub(super) fn matches(&self, addr: SocketAddr, desc: &str) -> bool {
+        self.internal_client.trim().parse() == Ok(addr.ip())
+            && self.internal_port == addr.port()
+            && self.description == desc
+    }
+}
+
 pub trait PortMapper: Send + Sync {
     fn discover(&self, timeout: Duration) -> BoxFuture<'_, GatewayInfo>;
     fn add_port(
@@ -89,7 +95,7 @@ pub trait PortMapper: Send + Sync {
         _proto: IpProtocol,
         _ext_port: u16,
     ) -> BoxFuture<'_, Option<RouterPortRule>> {
-        Box::pin(async { None })
+        Box::pin(std::future::ready(None))
     }
     fn local_ip_for_gateway(&self, _gateway_ip: Ipv4Addr) -> Option<IpAddr> {
         None
@@ -135,6 +141,14 @@ impl UpnpPortMapper {
         Ok(g)
     }
 
+    fn should_rediscover(error: &anyhow::Error) -> bool {
+        error.is::<tokio::time::error::Elapsed>()
+            || matches!(
+                error.downcast_ref(),
+                Some(igd_next::AddPortError::RequestError(_))
+            )
+    }
+
     async fn add_port_once(
         &self,
         gw: &Gateway<IgdTokio>,
@@ -143,27 +157,21 @@ impl UpnpPortMapper {
         local: SocketAddr,
         lease: u32,
         desc: &str,
-    ) -> std::result::Result<(), (anyhow::Error, bool)> {
+    ) -> Result<()> {
         let p = igd_proto(proto);
         let call = |l| async move {
             tokio::time::timeout(self.timeout, gw.add_port(p, ext, local, l, desc))
                 .await
-                .map_err(|_| (anyhow!("UPnP add_port({proto} {ext}) timed out"), true))
-        };
-        let to_err = |e: igd_next::AddPortError, tag: &str| {
-            let net = matches!(e, igd_next::AddPortError::RequestError(_));
-            (
-                anyhow!("UPnP add_port({proto} {ext}{tag}) failed: {e}"),
-                net,
-            )
+                .with_context(|| format!("UPnP add_port({proto} {ext}) timed out"))
         };
         match call(lease).await? {
-            Ok(()) => Ok(()),
             Err(igd_next::AddPortError::OnlyPermanentLeasesSupported) if lease > 0 => {
                 tracing::info!(%proto, ext_port = ext, "UPnP gateway requires permanent leases (725); retrying with lease=0");
-                call(0).await?.map_err(|e| to_err(e, ", lease=0"))
+                call(0)
+                    .await?
+                    .with_context(|| format!("UPnP add_port({proto} {ext}, lease=0) failed"))
             }
-            Err(e) => Err(to_err(e, "")),
+            result => result.with_context(|| format!("UPnP add_port({proto} {ext}) failed")),
         }
     }
 }
@@ -185,22 +193,16 @@ impl PortMapper for UpnpPortMapper {
                 IpAddr::V4(v4) => Some(v4),
                 IpAddr::V6(_) => None,
             };
-            match tokio::time::timeout(timeout, gw.get_external_ip()).await {
-                Ok(Ok(IpAddr::V4(v4))) => GatewayInfo {
-                    gateway_ip,
-                    wan_ip: Some(v4),
-                    upnp_available: true,
-                },
-                Ok(Ok(IpAddr::V6(_))) => GatewayInfo {
-                    gateway_ip,
-                    wan_ip: None,
-                    upnp_available: true,
-                },
-                _ => GatewayInfo {
-                    gateway_ip,
-                    wan_ip: None,
-                    upnp_available: fresh,
-                },
+            let (wan_ip, upnp_available) =
+                match tokio::time::timeout(timeout, gw.get_external_ip()).await {
+                    Ok(Ok(IpAddr::V4(ip))) => (Some(ip), true),
+                    Ok(Ok(IpAddr::V6(_))) => (None, true),
+                    _ => (None, fresh),
+                };
+            GatewayInfo {
+                gateway_ip,
+                wan_ip,
+                upnp_available,
             }
         })
     }
@@ -220,15 +222,13 @@ impl PortMapper for UpnpPortMapper {
                 .add_port_once(&gw, proto, ext_port, local_addr, lease_secs, &desc)
                 .await
             {
-                Ok(()) => Ok(()),
-                Err((e, false)) => Err(e),
-                Err((_, true)) => {
+                Err(e) if Self::should_rediscover(&e) => {
                     *self.gw.lock().await = None;
                     let gw = self.gateway(self.timeout).await?;
                     self.add_port_once(&gw, proto, ext_port, local_addr, lease_secs, &desc)
                         .await
-                        .map_err(|(e, _)| e)
                 }
+                result => result,
             }
         })
     }
@@ -240,10 +240,12 @@ impl PortMapper for UpnpPortMapper {
             };
             match tokio::time::timeout(self.timeout, gw.remove_port(igd_proto(proto), ext_port))
                 .await
-                .map_err(|_| anyhow!("UPnP remove_port({proto} {ext_port}) timed out"))?
+                .with_context(|| format!("UPnP remove_port({proto} {ext_port}) timed out"))?
             {
                 Ok(()) | Err(igd_next::RemovePortError::NoSuchPortMapping) => Ok(()),
-                Err(e) => Err(anyhow!("UPnP remove_port({proto} {ext_port}) failed: {e}")),
+                Err(e) => {
+                    Err(e).with_context(|| format!("UPnP remove_port({proto} {ext_port}) failed"))
+                }
             }
         })
     }
@@ -292,11 +294,11 @@ impl PortMapper for UpnpPortMapper {
 }
 
 fn crab_timeout(budget: Duration) -> CrabTimeoutConfig {
-    let initial = Duration::from_millis(250).min(budget.max(Duration::from_millis(50)));
+    let initial = budget.clamp(Duration::from_millis(50), Duration::from_millis(250));
     CrabTimeoutConfig {
         initial_timeout: initial,
         max_retries: 2,
-        max_retry_timeout: Some(Duration::from_secs(1).min(budget.max(initial))),
+        max_retry_timeout: Some(budget.clamp(initial, Duration::from_secs(1))),
     }
 }
 
@@ -331,29 +333,19 @@ impl PortMapper for NatPmpPortMapper {
             let Some(gw_ip) = self.resolve_gateway().await else {
                 return GatewayInfo::default();
             };
-            match tokio::time::timeout(
-                timeout,
-                crab_nat::natpmp::external_address(gw_ip.into(), Some(crab_timeout(timeout))),
-            )
-            .await
-            {
-                Ok(Ok(wan_ip)) => GatewayInfo {
-                    gateway_ip: Some(gw_ip),
-                    wan_ip: Some(wan_ip),
-                    upnp_available: true,
-                },
+            let probe =
+                crab_nat::natpmp::external_address(gw_ip.into(), Some(crab_timeout(timeout)));
+            let (wan_ip, upnp_available) = match tokio::time::timeout(timeout, probe).await {
+                Ok(Ok(ip)) => (Some(ip), true),
                 Ok(Err(crab_nat::natpmp::Failure::UnsupportedVersion(VersionCode::Pcp))) => {
-                    GatewayInfo {
-                        gateway_ip: Some(gw_ip),
-                        wan_ip: None,
-                        upnp_available: true,
-                    }
+                    (None, true)
                 }
-                _ => GatewayInfo {
-                    gateway_ip: Some(gw_ip),
-                    wan_ip: None,
-                    upnp_available: false,
-                },
+                _ => (None, false),
+            };
+            GatewayInfo {
+                gateway_ip: Some(gw_ip),
+                wan_ip,
+                upnp_available,
             }
         })
     }
@@ -367,23 +359,27 @@ impl PortMapper for NatPmpPortMapper {
         _desc: &str,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let ext_nz = NonZeroU16::new(ext_port)
-                .ok_or_else(|| anyhow!("NAT-PMP/PCP external port must be > 0"))?;
-            let int_nz = NonZeroU16::new(local_addr.port())
-                .ok_or_else(|| anyhow!("NAT-PMP/PCP local port must be > 0"))?;
+            let ext_nz =
+                NonZeroU16::new(ext_port).context("NAT-PMP/PCP external port must be > 0")?;
+            let int_nz =
+                NonZeroU16::new(local_addr.port()).context("NAT-PMP/PCP local port must be > 0")?;
             let gw_addr: GatewayAddress = self
                 .resolve_gateway()
                 .await
-                .ok_or_else(|| anyhow!("NAT-PMP/PCP gateway not found"))?
+                .context("NAT-PMP/PCP gateway not found")?
                 .into();
             let key = (proto, ext_port);
 
-            if let Some(mut m) = self.mappings.lock().await.get(&key).cloned() {
+            let existing = self.mappings.lock().await.get(&key).cloned();
+            if let Some(mut m) = existing {
                 let same_client = !matches!(m.mapping_type(), PortMappingType::Pcp { client, .. } if client != local_addr.ip());
                 if m.gateway() == gw_addr
                     && m.internal_port() == int_nz
                     && same_client
-                    && let Ok(Ok(())) = tokio::time::timeout(self.timeout, m.renew()).await
+                    && matches!(
+                        tokio::time::timeout(self.timeout, m.renew()).await,
+                        Ok(Ok(()))
+                    )
                     && m.external_port().get() == ext_port
                 {
                     self.mappings.lock().await.insert(key, m);
@@ -413,14 +409,12 @@ impl PortMapper for NatPmpPortMapper {
             };
             let mapping = tokio::time::timeout(self.timeout, req)
                 .await
-                .map_err(|_| anyhow!("NAT-PMP/PCP add_port({proto} {ext_port}) timed out"))?
-                .map_err(|e| anyhow!("NAT-PMP/PCP add_port({proto} {ext_port}) failed: {e}"))?;
+                .with_context(|| format!("NAT-PMP/PCP add_port({proto} {ext_port}) timed out"))?
+                .with_context(|| format!("NAT-PMP/PCP add_port({proto} {ext_port}) failed"))?;
             if mapping.external_port().get() != ext_port {
                 let got = mapping.external_port().get();
                 let _ = tokio::time::timeout(self.timeout, mapping.try_drop()).await;
-                return Err(anyhow!(
-                    "NAT-PMP/PCP assigned external {proto} port {got} instead of {ext_port}"
-                ));
+                bail!("NAT-PMP/PCP assigned external {proto} port {got} instead of {ext_port}");
             }
             self.mappings.lock().await.insert(key, mapping);
             Ok(())
@@ -433,17 +427,17 @@ impl PortMapper for NatPmpPortMapper {
             let Some(mapping) = self.mappings.lock().await.remove(&key) else {
                 return Ok(());
             };
-            match tokio::time::timeout(self.timeout, mapping.try_drop()).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err((e, m))) => {
+            match tokio::time::timeout(self.timeout, mapping.try_drop())
+                .await
+                .with_context(|| format!("NAT-PMP/PCP remove_port({proto} {ext_port}) timed out"))?
+            {
+                Ok(()) => Ok(()),
+                Err((e, m)) => {
                     self.mappings.lock().await.insert(key, m);
-                    Err(anyhow!(
-                        "NAT-PMP/PCP remove_port({proto} {ext_port}) failed: {e}"
-                    ))
+                    Err(e).with_context(|| {
+                        format!("NAT-PMP/PCP remove_port({proto} {ext_port}) failed")
+                    })
                 }
-                Err(_) => Err(anyhow!(
-                    "NAT-PMP/PCP remove_port({proto} {ext_port}) timed out"
-                )),
             }
         })
     }
@@ -516,13 +510,16 @@ impl PortMapper for ChainedPortMapper {
                     .await
                 {
                     Ok(()) => {
-                        tracing::info!(%proto, ext_port, %local_addr, upnp_error = %pe, "UPnP failed; mapped via NAT-PMP/PCP fallback");
+                        tracing::info!(%proto, ext_port, %local_addr, upnp_error = %format_args!("{pe:#}"), "UPnP failed; mapped via NAT-PMP/PCP fallback");
                         self.owners.lock().await.insert(key, false);
                         Ok(())
                     }
-                    Err(fe) => Err(anyhow!(
-                        "port mapping failed for {proto} {ext_port} (UPnP: {pe}; NAT-PMP/PCP: {fe})"
-                    )),
+                    Err(fe) => {
+                        let msg = format!(
+                            "port mapping failed for {proto} {ext_port} (NAT-PMP/PCP: {fe:#}), UPnP"
+                        );
+                        Err(pe.context(msg))
+                    }
                 },
             }
         })
@@ -549,6 +546,10 @@ impl PortMapper for ChainedPortMapper {
         ext_port: u16,
     ) -> BoxFuture<'_, Option<RouterPortRule>> {
         Box::pin(async move {
+            // Do not spend the cleanup timeout rediscovering IGD for a NAT-PMP lease.
+            if self.owners.lock().await.get(&(proto, ext_port)) == Some(&false) {
+                return self.fallback.find_port_mapping(proto, ext_port).await;
+            }
             match self.primary.find_port_mapping(proto, ext_port).await {
                 Some(m) => Some(m),
                 None => self.fallback.find_port_mapping(proto, ext_port).await,
@@ -568,4 +569,35 @@ pub fn default_port_mapper(timeout: Duration) -> ChainedPortMapper {
         Arc::new(UpnpPortMapper::new(timeout)),
         Arc::new(NatPmpPortMapper::new(timeout)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use igd_next::{AddPortError, RequestError};
+
+    #[test]
+    fn lan_ip_accepts_private_addresses_but_excludes_ipv4_fake_ips() {
+        for addr in ["198.18.0.0", "198.19.255.255", "127.0.0.1", "::1", "::"] {
+            assert!(!is_usable_lan_ip(addr.parse().unwrap()), "{addr}");
+        }
+        for addr in ["192.168.0.1", "10.1.0.2", "fd00::1"] {
+            assert!(is_usable_lan_ip(addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_rediscovery_distinguishes_transport_errors_from_port_conflicts() {
+        let timeout = tokio::time::timeout(Duration::from_secs(1), std::future::pending::<()>())
+            .await
+            .context("add port")
+            .unwrap_err();
+        let request =
+            AddPortError::RequestError(RequestError::InvalidResponse("bad response".into()));
+        let request = anyhow::Error::new(request).context("add port");
+        let conflict = anyhow::Error::new(AddPortError::PortInUse).context("add port");
+        assert!(UpnpPortMapper::should_rediscover(&timeout));
+        assert!(UpnpPortMapper::should_rediscover(&request));
+        assert!(!UpnpPortMapper::should_rediscover(&conflict));
+    }
 }
