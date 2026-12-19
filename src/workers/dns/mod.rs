@@ -141,10 +141,6 @@ fn provider_error(err: DnsError) -> DnsError {
 }
 
 impl DnsClient for DnsProviderClient {
-    fn supports_ddns(&self) -> bool {
-        !self.txt_only
-    }
-
     fn set_rrset(
         &self,
         name: String,
@@ -162,6 +158,7 @@ impl DnsClient for DnsProviderClient {
             Ok(())
         })
     }
+
     fn add_to_rrset(
         &self,
         name: String,
@@ -229,6 +226,9 @@ impl DnsClient for DnsProviderClient {
                 .iter()
                 .collect())
         })
+    }
+    fn supports_ddns(&self) -> bool {
+        !self.txt_only
     }
     fn min_ttl(&self) -> u32 {
         self.min_ttl

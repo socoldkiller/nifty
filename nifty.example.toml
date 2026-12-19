@@ -13,7 +13,7 @@ api_token = "REPLACE_WITH_YOUR_TOKEN"
 
 [upnp]
 enabled = true
-protocol = "tcp" # tcp、udp 或 both
+protocol = "both" # tcp、udp 或 both
 external_port = 443
 local_port = 8443
 lease_secs = 3600
