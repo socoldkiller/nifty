@@ -119,6 +119,11 @@ pub(crate) fn is_loopback_authority(raw: &str, require_port: bool) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+pub(crate) fn is_wildcard_bind(bind: &str) -> bool {
+    bind.parse::<std::net::SocketAddrV4>()
+        .is_ok_and(|addr| addr.ip().is_unspecified())
+}
+
 fn require_non_empty(field: &str, value: &str) -> Result<()> {
     ensure!(!value.trim().is_empty(), "{field} must not be empty");
     Ok(())
@@ -148,7 +153,7 @@ impl Default for Config {
             upnp: UpnpConfig::default(),
             acme: AcmeConfig::default(),
             reload_hook: None,
-            api_bind: "127.0.0.1:17890".into(),
+            api_bind: "0.0.0.0:17890".into(),
             timing: TimingConfig::default(),
         }
     }
@@ -272,8 +277,8 @@ impl Config {
             );
         }
         ensure!(
-            is_loopback_authority(&self.api_bind, true),
-            "api_bind {:?} must be a loopback host:port",
+            is_loopback_authority(&self.api_bind, true) || is_wildcard_bind(&self.api_bind),
+            "api_bind {:?} must be a loopback host:port or 0.0.0.0:port",
             self.api_bind
         );
         match (&self.challenge, &self.dns) {

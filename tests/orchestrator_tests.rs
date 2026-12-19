@@ -1896,7 +1896,7 @@ fn config_validation_normalization_resolver_and_helpers() {
         },
         {
             let mut c = base.clone();
-            c.api_bind = "0.0.0.0:17890".into();
+            c.api_bind = "[::]:17890".into();
             c
         },
         {
@@ -1954,6 +1954,8 @@ fn config_validation_normalization_resolver_and_helpers() {
         algorithm: "hmac-sha512".into(),
     });
     good.normalize();
+    good.validate().unwrap();
+    good.api_bind = "0.0.0.0:17890".into();
     good.validate().unwrap();
     assert!(good.acme.email.is_none());
     assert_eq!(good.domains, vec!["*.example.com", "app.example.com"]);

@@ -1,6 +1,8 @@
+mod admin;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, is_loopback_authority};
+use crate::config::{Config, is_loopback_authority, is_wildcard_bind};
 use crate::events::EventBus;
 use crate::supervisor::HotReloadDaemon;
 use crate::workers::dns::{detect_provider_by_ns, providers::provider_forms};
@@ -63,6 +65,10 @@ impl ApiState {
 }
 
 pub fn build_router(state: Arc<ApiState>) -> Router {
+    routes(state).layer(middleware::from_fn(loopback_guard))
+}
+
+fn routes(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(UI_HTML) }))
         .route(
@@ -74,7 +80,6 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         .route("/api/providers", get(|| async { Json(provider_forms()) }))
         .route("/api/detect-ns", post(api_detect_ns))
         .route("/api/config", get(get_config).post(save_config))
-        .layer(middleware::from_fn(loopback_guard))
         .with_state(state)
 }
 
@@ -157,18 +162,67 @@ pub async fn serve_listener(
     state: Arc<ApiState>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    tracing::info!(
-        "Wizard UI, control API and SSE available at http://{}",
-        listener.local_addr()?
+    ensure!(
+        listener.local_addr()?.ip().is_loopback(),
+        "unauthenticated API requires loopback"
     );
-    axum::serve(listener, build_router(state.clone()))
-        .with_graceful_shutdown(async move {
-            cancel.cancelled().await;
-            state.stop.cancel();
-            state.bus.set_stage("shutting_down"); // Wake idle SSE streams.
+    ControlListener {
+        listener,
+        authorization: None,
+    }
+    .serve(state, cancel)
+    .await
+}
+
+/// Keep the authentication policy attached to the socket for its entire lifetime.
+pub struct ControlListener {
+    listener: TcpListener,
+    authorization: Option<Arc<str>>,
+}
+
+impl ControlListener {
+    pub async fn bind(bind: &str, config_path: &Path) -> Result<Self> {
+        if !is_wildcard_bind(bind) {
+            return Ok(Self {
+                listener: bind_loopback(bind).await?,
+                authorization: None,
+            });
+        }
+        let authorization = admin::authorization(config_path)?;
+        let listener = TcpListener::bind(bind)
+            .await
+            .with_context(|| format!("bind control API on {bind}"))?;
+        Ok(Self {
+            listener,
+            authorization: Some(authorization),
         })
-        .await?;
-    Ok(())
+    }
+
+    pub async fn serve(self, state: Arc<ApiState>, cancel: CancellationToken) -> Result<()> {
+        let addr = self.listener.local_addr()?;
+        let app = if let Some(expected) = self.authorization {
+            tracing::warn!(%addr, "HTTP Basic authentication on all IPv4 interfaces. Use a trusted private network or VPN");
+            tracing::info!(
+                "Wizard UI at http://127.0.0.1:{} or use the server LAN IPv4 address",
+                addr.port()
+            );
+            routes(state.clone()).layer(middleware::from_fn_with_state(
+                expected,
+                admin::remote_guard,
+            ))
+        } else {
+            tracing::info!("Wizard UI, control API and SSE available at http://{addr}");
+            build_router(state.clone())
+        };
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(async move {
+                cancel.cancelled().await;
+                state.stop.cancel();
+                state.bus.set_stage("shutting_down"); // Wake idle SSE streams.
+            })
+            .await?;
+        Ok(())
+    }
 }
 
 async fn sse_events(

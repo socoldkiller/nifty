@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use nifty::api::{ApiState, bind_loopback, serve_listener};
+use nifty::api::{ApiState, ControlListener};
 use nifty::config::Config;
 use nifty::events::EventBus;
 use nifty::supervisor::{HotReloadDaemon, Nifty};
@@ -25,11 +25,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     Setup {
-        #[arg(long, default_value = "127.0.0.1:17890")]
-        bind: String,
+        /// Control API address (default 0.0.0.0:17890 with a generated admin password).
+        #[arg(long)]
+        bind: Option<String>,
     },
     Check,
     Up {
+        /// Control API address (default 0.0.0.0:17890 with a generated admin password).
         #[arg(long)]
         bind: Option<String>,
     },
@@ -48,6 +50,20 @@ fn load_best_effort(path: &Path) -> Option<Config> {
     })
 }
 
+async fn control_listener(
+    path: &Path,
+    bind: Option<String>,
+    cfg: Option<&Config>,
+) -> Result<ControlListener> {
+    let bind = bind
+        .or_else(|| {
+            cfg.map(|c| c.api_bind.trim().to_owned())
+                .filter(|b| !b.is_empty())
+        })
+        .unwrap_or_else(|| Config::default().api_bind);
+    ControlListener::bind(&bind, path).await
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -61,7 +77,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Setup { bind } => {
-            let listener = bind_loopback(&bind).await?;
+            let loaded = load_best_effort(&cli.config);
+            let listener = control_listener(&cli.config, bind, loaded.as_ref()).await?;
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
             tokio::spawn(async move {
@@ -70,12 +87,12 @@ async fn main() -> Result<()> {
             });
             let state = Arc::new(ApiState::new(
                 EventBus::new(),
-                cli.config.clone(),
-                load_best_effort(&cli.config),
+                cli.config,
+                loaded,
                 None,
                 false,
             ));
-            serve_listener(listener, state, cancel).await?;
+            listener.serve(state, cancel).await?;
         }
         Cmd::Check => {
             let cfg = if cli
@@ -98,15 +115,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Up { bind } => {
             let loaded = load_best_effort(&cli.config);
-            let bind = bind
-                .or_else(|| {
-                    loaded
-                        .as_ref()
-                        .map(|c| c.api_bind.clone())
-                        .filter(|b| !b.trim().is_empty())
-                })
-                .unwrap_or_else(|| "127.0.0.1:17890".into());
-            let listener = bind_loopback(&bind).await?;
+            let listener = control_listener(&cli.config, bind, loaded.as_ref()).await?;
             let (bus, api_stop) = (EventBus::new(), CancellationToken::new());
             let _api_guard = api_stop.clone().drop_guard();
             let runtime = Arc::new(HotReloadDaemon::live(bus.clone()));
@@ -117,7 +126,7 @@ async fn main() -> Result<()> {
                 Some(Arc::clone(&runtime)),
                 true,
             ));
-            let api_task = tokio::spawn(serve_listener(listener, api_state, api_stop.clone()));
+            let api_task = tokio::spawn(listener.serve(api_state, api_stop.clone()));
 
             if let Some(cfg) = loaded {
                 if let Err(e) = runtime.apply(cfg).await {
@@ -126,9 +135,7 @@ async fn main() -> Result<()> {
                 }
             } else {
                 bus.set_stage("awaiting_setup");
-                tracing::info!(
-                    "no config yet; open http://{bind} or POST http://{bind}/api/config"
-                );
+                tracing::info!("no config yet; open the wizard or POST /api/config");
             }
 
             shutdown_signal().await;

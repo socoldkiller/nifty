@@ -1,6 +1,8 @@
 # Copy to nifty.toml and replace the domain and credentials. Start with a dedicated test subdomain.
 domains = ["home.example.com"]
-api_bind = "127.0.0.1:17890"
+# All IPv4 interfaces. Read the generated password from nifty.toml.admin-password.
+# Use 127.0.0.1:17890 for local-only access without authentication.
+api_bind = "0.0.0.0:17890"
 # Optional for external services. Executed via sh -c; adjust for your environment.
 # reload_hook = "nginx -s reload"
 

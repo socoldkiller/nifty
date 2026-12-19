@@ -12,7 +12,7 @@
 ![HTTPS](https://img.shields.io/badge/HTTPS-Let%27s%20Encrypt%20Auto--Renew-6366f1?style=flat-square)
 ![Rust Nightly](https://img.shields.io/badge/Rust-Nightly%20%7C%20Edition%202024-orange?style=flat-square)
 
-[它能做什么](#它能做什么) · [工作方式](#工作方式) · [快速开始](#快速开始) · [常见用法](#常见用法) · [本机管理接口](#本机管理接口) · [嵌入 Rust](#嵌入-rust-程序)
+[它能做什么](#它能做什么) · [工作方式](#工作方式) · [快速开始](#快速开始) · [常见用法](#常见用法) · [管理接口](#管理接口) · [嵌入 Rust](#嵌入-rust-程序)
 
 </div>
 
@@ -31,8 +31,8 @@
 
 ```mermaid
 flowchart LR
-    subgraph Background["Nifty 在后台自动维护（仅本机可访问，不经过访问流量）"]
-        UI["本机网页控制台"]
+    subgraph Background["Nifty 在后台自动维护（管理端口与业务流量分离）"]
+        UI["网页控制台"]
         NET["网络体检与端口映射"]
         DNS["动态域名自动同步"]
         ACME["HTTPS 证书签发与续期"]
@@ -67,7 +67,7 @@ flowchart LR
 | **懂家宽网络，不瞎写 IP** | 综合路由器、STUN、HTTP 与 IPv6 多路交叉检查，能识别运营商内网（CGNAT / 双层 NAT）、多出口冲突和透明代理干扰，绝不把代理 IP 错写进域名；还能一键从公网反向实测，确认外网真的连得进来。 |
 | **78 家 DNS 服务商开箱即用** | 内置 Cloudflare、阿里云、腾讯云、AWS Route 53、华为云、火山引擎、百度智能云、Azure DNS、自建 RFC 2136 等 78 家服务商；主流厂商填完域名即可自动识别。 |
 | **两种证书获取方式** | **DNS-01** 支持 `*.example.com` 泛域名证书，并顺带自动同步动态域名；**HTTP-01** 无需交出 DNS 密钥，自动向路由器临时借用 80 端口完成验证。 |
-| **打开浏览器就能配** | 启动自带本机网页控制台（默认 `127.0.0.1:17890`），支持向导式配置、一键网络体检、实时进度与日志查看；改完保存即时生效，仅允许本机访问。 |
+| **打开浏览器就能配** | 启动自带网页控制台（默认 `0.0.0.0:17890`），支持向导式配置、一键网络体检、实时进度与日志查看；保存后即时生效，首次启动自动生成管理密码。 |
 | **单独运行，或嵌进 Rust 程序** | 独立运行时自动安全保存证书（`0600` 权限）并执行重载命令（如 `nginx -s reload`）；嵌入 Rust 服务时，证书到期直接在内存里自动换新，程序无需重启。 |
 
 ## 快速开始
@@ -79,7 +79,18 @@ flowchart LR
 | Linux x86_64（glibc） | [nifty-linux-x86_64.tar.gz](https://github.com/socoldkiller/nifty/releases/latest/download/nifty-linux-x86_64.tar.gz) |
 | macOS Apple Silicon | [nifty-macos-arm64.tar.gz](https://github.com/socoldkiller/nifty/releases/latest/download/nifty-macos-arm64.tar.gz) |
 
-解压后在所在目录运行 `./nifty up`，打开 [本机控制台](http://127.0.0.1:17890) 即可配置。在 [Releases](https://github.com/socoldkiller/nifty/releases/latest) 可以下载 SHA-256 校验文件。macOS 版本未经 Apple 公证。
+解压后在所在目录运行 `./nifty up`，参见[登录管理页](#登录管理页)。在 [Releases](https://github.com/socoldkiller/nifty/releases/latest) 可以下载 SHA-256 校验文件。macOS 版本未经 Apple 公证。
+
+### 登录管理页
+
+当前源码默认监听 `0.0.0.0:17890`。在本机打开 [http://127.0.0.1:17890](http://127.0.0.1:17890)，在同一局域网内请使用服务器的实际 IPv4 地址，例如 `http://192.168.1.20:17890`。
+
+- 用户名为 `admin`。首次启动时自动生成密码，另开终端在启动目录执行 `cat nifty.toml.admin-password` 查看。使用 `--config /path/to/app.toml` 时，密码文件为 `/path/to/app.toml.admin-password`。
+- 重启沿用原密码。需要重置时，停止服务，移走密码文件后重新启动。请保护好该文件，Unix 上仅允许文件所有者读写（`0600`）。
+- 旧配置显式指定 `127.0.0.1:17890` 时仍只允许本机访问，免登录。要开放访问，将顶层 `api_bind` 改为 `"0.0.0.0:17890"` 并重启。已发布的 v0.1.0 仅支持本机访问。
+
+> [!WARNING]
+> 默认监听所有 IPv4 网卡，包括公网网卡。管理页能修改 DNS 凭证、证书路径和重载命令。HTTP Basic 认证不加密传输，请用防火墙限制来源，仅在可信私网或 VPN 内使用，切勿将管理端口映射到公网。只在本机使用时可运行 `./nifty up --bind 127.0.0.1:17890`。
 
 ### 从源码编译
 
@@ -95,7 +106,7 @@ cargo build --release --locked
 ./target/release/nifty up
 ```
 
-首次运行且尚无配置文件时，打开浏览器访问 **[http://127.0.0.1:17890](http://127.0.0.1:17890)**：
+首次运行且尚无配置文件时，[登录管理页](#登录管理页)后按以下步骤操作。
 
 1. 点击 **立即 Check**，先确认当前宽带出口与公网入站是否畅通。
 2. 填入你的域名（首次推荐用单独的测试子域名）、验证方式、服务端口和 DNS 凭证。
@@ -128,8 +139,8 @@ nifty [--config /path/to/nifty.toml] <command>
 
 | 命令 | 说明 |
 | --- | --- |
-| `nifty up [--bind 127.0.0.1:17890]` | 长期在后台运行：持续维护端口映射、动态域名和证书，并启动本机网页控制台与实时日志。已有配置时自动生效，否则等待网页提交。 |
-| `nifty setup [--bind 127.0.0.1:17890]` | 只启动本机配置网页；保存配置后可另行启动 `nifty up`。 |
+| `nifty up [--bind 0.0.0.0:17890]` | 长期在后台运行：持续维护端口映射、动态域名和证书，并启动网页控制台与实时日志。已有配置时自动生效，否则等待网页提交。 |
+| `nifty setup [--bind 0.0.0.0:17890]` | 只启动配置网页；保存配置后可另行启动 `nifty up`。 |
 | `nifty check` | 做一次完整体检：检查公网出口、路由器状态、本地证书剩余有效期，并从公网反向测试端口是否真的连通（有 UPnP 时临时借用高位端口，测完立即清理）。 |
 | `nifty renew [--force]` | 立即检查一次证书，临近到期则续签；加上 `--force` 强制重新签发。 |
 
@@ -180,9 +191,13 @@ reload_hook = "nginx -s reload"
 - 在 `nifty up` 后台运行时，如果重载命令失败，会在下一次成功的证书检查时自动重试（重试状态不跨进程保存）。
 - 运行单次 `nifty renew` 时若提示重载失败，请检查命令并手动重载你的服务。
 
-## 本机管理接口
+## 管理接口
 
-`nifty up` 和 `nifty setup` 启动后，默认在 `127.0.0.1:17890` 提供网页界面与 HTTP 接口，方便自建脚本或桌面工具对接。服务严格限制只允许本机访问（附带 `Host` / `Origin` / `Sec-Fetch-Site` 跨站防护），请仅面向可信的本机用户开放。
+`nifty up` 和 `nifty setup` 共用[管理密码](#登录管理页)。监听 `0.0.0.0` 时，网页、API 和 SSE 均要求 HTTP Basic 认证，并检查 `Host`、`Origin` 和 `Sec-Fetch-Site`。例如，执行以下命令后按提示输入密码。
+
+```sh
+curl -u admin http://127.0.0.1:17890/api/tasks
+```
 
 | 接口 | 用途 |
 | --- | --- |
@@ -264,7 +279,7 @@ DNS-01 与 DDNS 共用 [src/workers/dns/providers.rs](src/workers/dns/providers.
 <summary><strong>旧版配置与接口迁移说明</strong></summary>
 
 - 旧配置里的 `[deploy].reload_hook` 读取时会自动迁移为顶层 `reload_hook`；旧的 `deploy_hook` 与 `check_local_port` 已不再执行。
-- 本机配置保存入口已统一为 `POST /api/config`，旧版 `/api/setup` 与 `/api/verify-dns` 已移除。
+- 配置保存入口已统一为 `POST /api/config`，旧版 `/api/setup` 与 `/api/verify-dns` 已移除。
 - Rust 嵌入入口已从旧版 `AutoExpose` 更换为 `Nifty::start` / `Nifty::start_with_bus`。
 
 </details>

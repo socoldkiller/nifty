@@ -1,5 +1,6 @@
 /target
 /data
 nifty.toml
+*.admin-password
 .DS_Store
 .idea/
