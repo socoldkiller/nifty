@@ -1125,7 +1125,7 @@ async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
             .to_vec(),
     )
     .unwrap();
-    assert!(html.contains("id=\"proto\"") && html.contains("无 DNS（仅 HTTP-01）"));
+    assert!(html.contains("id=\"proto\"") && html.contains("No DNS (HTTP-01 only)"));
 
     runtime.shutdown().await;
     assert!(log.lock().unwrap().contains(&"upnp_remove:443".to_string()));

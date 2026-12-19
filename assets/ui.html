@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Nifty</title>
@@ -24,35 +24,35 @@
 <div class="wrap">
   <div class="card">
     <b>Nifty</b> <span class="m" id="stage">stage: init</span> · <span class="m" id="cert">cert: -</span> · <span class="m" id="sse">SSE...</span>
-    <div class="m">纯本机控制面 (127.0.0.1)，不转发业务流量</div>
+    <div class="m">Local-only control plane (127.0.0.1); does not proxy application traffic</div>
   </div>
   <div class="card">
-    <div class="row" style="justify-content:space-between"><b>1. 家宽出口与网络体检</b><button class="s" onclick="runCheck()">立即 Check</button></div>
-    <div id="chk" class="m">点击 Check 执行 UPnP WAN + STUN + 直连 HTTP 交叉验证及公网入站回连检测。</div>
+    <div class="row" style="justify-content:space-between"><b>1. Egress &amp; Network Diagnostics</b><button class="s" onclick="runCheck()">Run Check</button></div>
+    <div id="chk" class="m">Click Run Check to cross-verify UPnP WAN, STUN, and direct HTTP egress plus public inbound reachability.</div>
   </div>
   <div class="card">
-    <b>2. 域名与 DNS 凭证</b>
+    <b>2. Domains &amp; DNS Credentials</b>
     <div class="row">
-      <div class="g"><input id="domains" placeholder="域名（逗号分隔，支持 *.example.com）" onblur="detectNs()" /></div>
-      <div><select id="mode" onchange="toggleHttp01()"><option value="dns01">DNS-01 (推荐)</option><option value="http01">HTTP-01 (临时 80)</option></select></div>
-      <div id="http01_box" style="width:110px;display:none"><input id="http01_port" type="number" value="0" placeholder="0=随机" title="HTTP-01 本机监听端口（UPnP 模式填 0 自动随机端口）" /></div>
-      <div class="row" style="margin:0"><select id="prov" onchange="renderProv()"></select><a id="bang" class="bang" href="#" target="_blank" rel="noopener noreferrer" title="服务商网站或凭证说明">!</a></div>
+      <div class="g"><input id="domains" placeholder="Domains (comma-separated, supports *.example.com)" onblur="detectNs()" /></div>
+      <div><select id="mode" onchange="toggleHttp01()"><option value="dns01">DNS-01 (Recommended)</option><option value="http01">HTTP-01 (Temporary 80)</option></select></div>
+      <div id="http01_box" style="width:110px;display:none"><input id="http01_port" type="number" value="0" placeholder="0=random" title="HTTP-01 local listen port (set 0 for an automatic random port in UPnP mode)" /></div>
+      <div class="row" style="margin:0"><select id="prov" onchange="renderProv()"></select><a id="bang" class="bang" href="#" target="_blank" rel="noopener noreferrer" title="Provider website or credential guide">!</a></div>
     </div>
     <div id="hints" class="hint"></div>
     <div id="fields" class="row"></div>
     <div class="row">
       <label class="m" style="display:flex;align-items:center;gap:4px"><input id="upnp_en" type="checkbox" checked /> UPnP</label>
-      <div><select id="proto" title="端口映射协议"><option value="tcp">TCP</option><option value="both">TCP+UDP (QUIC/H3)</option><option value="udp">UDP (纯 QUIC)</option></select></div>
-      <div style="width:95px"><input id="ext" type="number" value="443" placeholder="外网端口" /></div>
-      <div style="width:95px"><input id="loc" type="number" value="443" placeholder="本机端口" /></div>
-      <div class="g"><input id="hook" placeholder="Reload Hook（可选）" /></div>
+      <div><select id="proto" title="Port mapping protocol"><option value="tcp">TCP</option><option value="both">TCP+UDP (QUIC/H3)</option><option value="udp">UDP (QUIC only)</option></select></div>
+      <div style="width:105px"><input id="ext" type="number" value="443" placeholder="Ext port" title="External port" /></div>
+      <div style="width:105px"><input id="loc" type="number" value="443" placeholder="Local port" title="Local port" /></div>
+      <div class="g"><input id="hook" placeholder="Reload Hook (optional)" /></div>
       <div><select id="stg"><option value="false">Production</option><option value="true">Staging</option></select></div>
     </div>
-    <div class="row"><button onclick="saveCfg()">保存配置</button><span id="msg" class="m"></span></div>
-    <div id="restart" class="hint" hidden>控制面监听地址已修改，重启后生效。启动参数 --bind 优先于配置文件。</div>
+    <div class="row"><button onclick="saveCfg()">Save Config</button><span id="msg" class="m"></span></div>
+    <div id="restart" class="hint" hidden>Control plane bind address changed; restart required to take effect. CLI --bind overrides the config file.</div>
   </div>
   <div class="card">
-    <b>3. Worker 任务状态 &amp; SSE 事件流</b>
+    <b>3. Worker Status &amp; SSE Event Stream</b>
     <div class="tasks" id="tasks" style="margin:8px 0"></div>
     <div class="log" id="logs"></div>
   </div>
@@ -64,7 +64,7 @@ function toggleHttp01(){ $('http01_box').style.display=$('mode').value==='http01
 async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}catch{return {ok:false,error:t||('HTTP '+r.status)};} }
 (async()=>{
   guides=await readJson(await fetch('/api/providers'));
-  $('prov').innerHTML='<option value="">无 DNS（仅 HTTP-01）</option>'+guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}${g.txt_only?' · 仅 TXT':''}</option>`).join('');
+  $('prov').innerHTML='<option value="">No DNS (HTTP-01 only)</option>'+guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}${g.txt_only?' · TXT only':''}</option>`).join('');
   const c=await readJson(await fetch('/api/config'));
   existingCfg=!!c.exists;
   $('restart').hidden=!c.restart_required;
@@ -107,13 +107,13 @@ function renderProv(prefill){
   const keepSecret=existingCfg&&savedProvider===g.id;
   $('bang').href=g.token_url;
   const hints=[...g.hints];
-  if(g.txt_only) hints.push('仅 DNS-01，不更新 A / AAAA。验证时会覆盖并清空对应的单值 TXT，请使用专用记录。');
+  if(g.txt_only) hints.push('DNS-01 only; does not update A/AAAA records. Validation overwrites and clears the single-value TXT record, so use a dedicated record.');
   $('hints').innerHTML=hints.map(h=>'• '+esc(h)).join('<br>');
   $('fields').innerHTML=g.fields.map(f=>{
     const isSec=g.secrets.includes(f), value=src?.provider===g.id&&!isSec?src[f]:null;
     if(typeof g.defaults[f]==='boolean')
       return `<label><input id="f_${f}" type="checkbox" ${(value??g.defaults[f])?'checked':''}> ${esc(f)}</label>`;
-    const note=isSec&&keepSecret?'（留空保持已存密钥）':Object.hasOwn(g.defaults,f)?'（可选）':'';
+    const note=isSec&&keepSecret?' (leave blank to keep stored secret)':Object.hasOwn(g.defaults,f)?' (optional)':'';
     return `<label class="g">${esc(f+note)}<input id="f_${f}" type="${isSec?'password':'text'}" value="${esc(value)}" autocomplete="off" /></label>`;
   }).join('');
 }
@@ -144,7 +144,7 @@ async function detectNs(){
     const j=await readJson(r);
     if(j.provider){
       if($('prov').value!==j.provider){ $('prov').value=j.provider; renderProv(); }
-      $('msg').textContent='自动识别为 '+j.provider;
+      $('msg').textContent='Auto-detected '+j.provider;
     }
   }
 }
@@ -168,34 +168,34 @@ async function saveCfg(){
     if(savedDns) for(const f of guides.find(g=>g.id===savedProvider).secrets) savedDns[f]='';
     renderProv();
     $('restart').hidden=!j.restart_required;
-    $('msg').textContent='已保存 '+j.path+(j.applied?'，启动结果见下方任务状态':'');
+    $('msg').textContent='Saved '+j.path+(j.applied?'; see worker status below for startup result':'');
   }
-  else $('msg').textContent='失败: '+(j.error||'请求失败');
+  else $('msg').textContent='Failed: '+(j.error||'request failed');
 }
 async function runCheck(){
-  $('chk').textContent='检测中...';
+  $('chk').textContent='Checking...';
   const r=await fetch('/api/check',{method:'POST'});
   const j=await readJson(r);
-  if(!r.ok||!j?.egress){ $('chk').textContent='检测失败: '+(j?.error||('HTTP '+r.status)); return; }
+  if(!r.ok||!j?.egress){ $('chk').textContent='Check failed: '+(j?.error||('HTTP '+r.status)); return; }
   drawChk(j);
 }
 function drawChk(d){
-  if(!d?.egress) return; const e=d.egress, gw=e.gateway_admin_url?` <a class="bang" href="${esc(e.gateway_admin_url)}" target="_blank" title="路由器后台">!</a>`:'';
+  if(!d?.egress) return; const e=d.egress, gw=e.gateway_admin_url?` <a class="bang" href="${esc(e.gateway_admin_url)}" target="_blank" title="Router admin">!</a>`:'';
   const maps=(d.mapped_ports||[]).map(m=>`${String(m.protocol||'').toUpperCase()} ${m.external_port}->${m.local_port}`).join(', ');
   const inbound=(d.inbound||[]).map(i=>{
-    const st=i.status==='reachable'?'可达':i.status==='unreachable'?'不可达':'未确定';
+    const st=i.status==='reachable'?'reachable':i.status==='unreachable'?'unreachable':'inconclusive';
     return `${String(i.protocol||'').toUpperCase()} <b>${st}</b> (${esc(i.source)}:${esc(i.port)}) ${esc(i.detail)}`;
   }).join(' | ');
-  $('chk').innerHTML=`<div>裁决:<b>${esc(e.verdict)}</b> v4:<b>${esc(e.selected_ipv4||'-')}</b> v6:<b>${esc(e.selected_ipv6||'-')}</b> UPnP:<b>${d.upnp_available?'可用':'不可用'}</b>${maps?` 映射:<b>${esc(maps)}</b>`:''}${gw}</div>`
-    +(inbound?`<div class="m">入站回连: ${inbound}</div>`:'')
+  $('chk').innerHTML=`<div>Verdict:<b>${esc(e.verdict)}</b> v4:<b>${esc(e.selected_ipv4||'-')}</b> v6:<b>${esc(e.selected_ipv6||'-')}</b> UPnP:<b>${d.upnp_available?'available':'unavailable'}</b>${maps?` Mappings:<b>${esc(maps)}</b>`:''}${gw}</div>`
+    +(inbound?`<div class="m">Inbound: ${inbound}</div>`:'')
     +`<div class="m">${(e.samples||[]).map(s=>esc(s.source)+'='+esc(s.ip||s.error)).join(' | ')}</div>`
     +(e.advice||[]).map(a=>`<div class="hint">${esc(a)}</div>`).join('');
 }
 function drawSnap(s){
-  $('stage').textContent=s.stage==='boot_failed'?'启动失败，请检查下方错误并重新保存':'stage: '+s.stage;
+  $('stage').textContent=s.stage==='boot_failed'?'Startup failed; check the errors below and save again':'stage: '+s.stage;
   $('cert').textContent='cert: '+(s.cert_days_left!=null?(s.cert_days_left+'d left'):'-');
   if(s.last_check) drawChk(s.last_check);
-  else $('chk').textContent='暂无检测结果';
+  else $('chk').textContent='No check results yet';
   $('tasks').innerHTML=Object.values(s.tasks||{}).map(t=>`<div class="tbox"><b>${esc(t.worker)}</b> <span class="m">[${esc(t.status)}]</span><div class="m">${esc(t.summary)}</div>${t.last_error?`<div class="m" style="color:var(--w)">${esc(t.last_error)}</div>`:''}</div>`).join('');
 }
 </script>

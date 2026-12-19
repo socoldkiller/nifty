@@ -111,12 +111,12 @@ impl DefaultIpProber {
         match resp {
             Err(e) => make(
                 InboundReachability::Inconclusive,
-                Some(format!("公网回连探针不可用: {e:#}")),
+                Some(format!("public inbound probe unavailable: {e:#}")),
             ),
             Ok(d) if d.ip.is_some_and(|obs| obs != expected_ip) => make(
                 InboundReachability::Unreachable,
                 Some(format!(
-                    "探针观测出口 IP ({}) 与本机期望 ({expected_ip}) 不一致，疑似透明代理或上层 NAT",
+                    "probe observed egress IP ({}) does not match expected ({expected_ip}); possible transparent proxy or upstream NAT",
                     d.ip.unwrap()
                 )),
             ),
@@ -125,9 +125,9 @@ impl DefaultIpProber {
                 InboundReachability::Unreachable,
                 Some(
                     if d.reachable {
-                        "远端回报端口开放但本机未收到公网连接，疑似连到了上游设备或 CGNAT 同段其他主机"
+                        "remote probe reported port open, but no public connection reached this host; it may have hit an upstream device or another host behind CGNAT"
                     } else {
-                        "远端无法建立入站 TCP 连接"
+                        "remote probe could not establish an inbound TCP connection"
                     }
                     .into(),
                 ),
@@ -227,28 +227,33 @@ pub fn evaluate_public_ip(
         .or_else(|| raw.local_global_v6.first().copied());
     let mut advice = Vec::new();
     if upnp_enabled && !gw.upnp_available {
-        advice
-            .push("未发现 UPnP / NAT-PMP / PCP 路由器，请开启 UPnP/NAT-PMP 或手动端口转发".into());
+        advice.push(
+            "no UPnP / NAT-PMP / PCP router discovered; enable UPnP/NAT-PMP or configure manual port forwarding"
+                .into(),
+        );
     }
 
     let candidate = gw.wan_ip.or_else(|| stun_ips.first().copied());
     let (verdict, selected_ipv4) = if let Some(wan) = gw.wan_ip.filter(|ip| !is_public_v4(*ip)) {
         advice.push(format!(
-            "WAN IP 为非公网 ({wan})，判定 CGNAT/双层 NAT，阻止写入 IPv4 DDNS"
+            "WAN IP ({wan}) is non-public; detected CGNAT/double NAT, blocking IPv4 DDNS updates"
         ));
         if selected_ipv6.is_some() {
-            advice.push("检测到公网 IPv6，可走 IPv6（注意放行路由 IPv6 防火墙）".into());
+            advice.push(
+                "public IPv6 detected; IPv6 can be used (ensure your router's IPv6 firewall allows inbound traffic)"
+                    .into(),
+            );
         }
         (PublicIpStatus::CgnatOrDoubleNat, None)
     } else if let Some(ip) = candidate {
         if stun_ips.iter().any(|s| *s != ip) {
             advice.push(format!(
-                "出口地址 ({ip}) 与 STUN 结果 ({stun_ips:?}) 存在冲突，拒绝写入 IPv4 DDNS"
+                "egress IP ({ip}) conflicts with STUN results ({stun_ips:?}); refusing IPv4 DDNS updates"
             ));
             (PublicIpStatus::MultiEgressDrift, None)
         } else if http_ips.iter().any(|h| *h != ip) {
             advice.push(format!(
-                "HTTP 探针 ({http_ips:?}) 偏离出口 ({ip})，疑似透明代理，已采信 {ip}"
+                "HTTP probe ({http_ips:?}) diverges from egress IP ({ip}); possible transparent proxy, trusting {ip}"
             ));
             (PublicIpStatus::ProxyInterference, Some(ip))
         } else {
@@ -257,7 +262,10 @@ pub fn evaluate_public_ip(
     } else if selected_ipv6.is_some() {
         (PublicIpStatus::Verified, None)
     } else {
-        advice.push("WAN 和 STUN 未确认公网 IPv4，本机也没有公网 IPv6".into());
+        advice.push(
+            "neither WAN nor STUN confirmed a public IPv4 address, and no public IPv6 address was found locally"
+                .into(),
+        );
         (PublicIpStatus::NoPublicIp, None)
     };
 
@@ -463,7 +471,13 @@ mod tests {
         );
         let mismatch = run_probe(&prober, &real_base, Ipv4Addr::new(203, 0, 114, 9)).await;
         assert_eq!(mismatch.status, InboundReachability::Unreachable);
-        assert!(mismatch.detail.as_deref().unwrap_or("").contains("不一致"));
+        assert!(
+            mismatch
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not match")
+        );
 
         let spoof = run_probe(&prober, &spoof_base, pub_ip).await;
         assert_eq!(spoof.status, InboundReachability::Unreachable);
@@ -472,7 +486,7 @@ mod tests {
                 .detail
                 .as_deref()
                 .unwrap_or("")
-                .contains("未收到公网连接")
+                .contains("no public connection reached this host")
         );
 
         assert_eq!(

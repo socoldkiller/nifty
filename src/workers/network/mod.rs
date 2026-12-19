@@ -368,7 +368,7 @@ impl NetworkWorker {
                         "local",
                         self.upnp.external_port,
                         format!(
-                            "未开启 UPnP 且本机端口 {} 不可临时监听（可能已被业务占用）: {e}",
+                            "UPnP is disabled and local port {} cannot be bound temporarily (may already be in use): {e}",
                             self.upnp.local_port
                         ),
                     ));
@@ -379,7 +379,7 @@ impl NetworkWorker {
                 "ipv4",
                 "upnp",
                 self.upnp.external_port,
-                "未检测到 UPnP/NAT-PMP 网关，无法借用临时端口验证 IPv4 公网回连",
+                "no UPnP/NAT-PMP gateway detected; cannot borrow a temporary port to verify IPv4 inbound reachability",
             ));
         } else {
             let l = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
@@ -389,7 +389,7 @@ impl NetworkWorker {
                         "ipv4",
                         "local",
                         0,
-                        format!("绑定临时 IPv4 端口失败: {e}"),
+                        format!("failed to bind temporary IPv4 port: {e}"),
                     ));
                 }
             };
@@ -413,7 +413,7 @@ impl NetworkWorker {
                         "ipv4",
                         "upnp",
                         ext,
-                        format!("借用临时 UPnP 端口失败: {e:#}"),
+                        format!("failed to borrow temporary UPnP port: {e:#}"),
                     ));
                 }
             }
@@ -439,7 +439,7 @@ impl NetworkWorker {
                         "ipv6",
                         "local",
                         0,
-                        format!("绑定临时 IPv6 端口失败: {e}"),
+                        format!("failed to bind temporary IPv6 port: {e}"),
                     ));
                 }
             },

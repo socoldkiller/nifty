@@ -1,7 +1,7 @@
-# 复制到 nifty.toml 后替换域名和凭证。请先用专用测试子域名。
+# Copy to nifty.toml and replace the domain and credentials. Start with a dedicated test subdomain.
 domains = ["home.example.com"]
 api_bind = "127.0.0.1:17890"
-# 外部服务可选。由 sh -c 执行，请按实际环境修改。
+# Optional for external services. Executed via sh -c; adjust for your environment.
 # reload_hook = "nginx -s reload"
 
 [challenge]
@@ -13,13 +13,13 @@ api_token = "REPLACE_WITH_YOUR_TOKEN"
 
 [upnp]
 enabled = true
-protocol = "both" # tcp、udp 或 both
+protocol = "both" # tcp, udp, or both
 external_port = 443
 local_port = 8443
 lease_secs = 3600
 
 [acme]
-staging = true # 确认测试签发成功后改为 false
+staging = true # set to false after verifying test issuance
 renew_before_days = 30
 account_path = "./data/acme-account.json"
 cert_path = "./data/fullchain.pem"

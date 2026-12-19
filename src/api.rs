@@ -269,7 +269,12 @@ async fn save_config(
     merge_json(&mut base, patch);
     let mut cfg: Config = match serde_json::from_value(base) {
         Ok(c) => c,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("配置格式错误: {e}")),
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid config format: {e}"),
+            );
+        }
     };
     cfg.normalize();
     if let (Some(dns), Some(old)) = (&mut cfg.dns, prev.as_ref().and_then(|c| c.dns.as_ref())) {

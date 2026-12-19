@@ -181,41 +181,41 @@ dns_providers! {
     Cloudflare("Cloudflare", CLOUDFLARE_TOKEN_DEEP_LINK) {
         keys: [], secrets: [api_token],
         ns: |h| h.ends_with(".cloudflare.com"),
-        hint: "点 ! 自动预填 Zone:Read + Zone:DNS:Edit 权限，创建后复制 Token",
+        hint: "Click ! to prefill Zone:Read + Zone:DNS:Edit permissions, then create and copy the token.",
         build: DnsUpdater::new_cloudflare(api_token, TIMEOUT),
     }
-    AliDns as "alidns"("阿里云 DNS (AliDNS)", "https://ram.console.aliyun.com/users") {
+    AliDns as "alidns"("Alibaba Cloud DNS (AliDNS)", "https://ram.console.aliyun.com/users") {
         keys: [access_key], secrets: [secret_key],
         optional region: Option<String> = null,
         ttl: 600, ns: |h| h.ends_with(".alidns.com") || h.ends_with(".hichina.com"),
-        hint: "新建 RAM 子账号，授 AliyunDNSFullAccess",
+        hint: "Create a RAM user and grant AliyunDNSFullAccess.",
         build: DnsUpdater::new_alidns(
             access_key, secret_key, region.as_deref(), None::<&str>, None::<&str>, TIMEOUT,
         ),
     }
-    TencentCloud as "tencentcloud"("腾讯云 DNS (DNSPod CAM)", "https://console.cloud.tencent.com/cam/capi") {
+    TencentCloud as "tencentcloud"("Tencent Cloud DNS (DNSPod CAM)", "https://console.cloud.tencent.com/cam/capi") {
         keys: [secret_id], secrets: [secret_key],
         optional region: Option<String> = null,
         ttl: 600, ns: |h| h.ends_with(".dnspod.net") || h.ends_with(".dnsv1.com"),
-        hint: "使用腾讯云 CAM SecretId/SecretKey，授 QcloudDNSPodFullAccess",
+        hint: "Use a Tencent Cloud CAM SecretId/SecretKey with QcloudDNSPodFullAccess.",
         build: DnsUpdater::new_tencentcloud(secret_id, secret_key, region.as_deref(), None::<&str>, TIMEOUT),
     }
     Route53("AWS Route53", "https://console.aws.amazon.com/iam/home#/users") {
         keys: [access_key], secrets: [secret_key],
         optional region: Option<String> = null,
         ns: |h| h.contains(".awsdns-"),
-        hint: "新建 IAM 用户并附加 AmazonRoute53FullAccess",
+        hint: "Create an IAM user and attach AmazonRoute53FullAccess.",
         build: DnsUpdater::new_route53(Route53Config {
             access_key_id: access_key.clone(), secret_access_key: secret_key.clone(),
             region: region.clone(), session_token: None, hosted_zone_id: None,
             private_zone_only: None, endpoint: None,
         }),
     }
-    Rfc2136("自建 DNS (RFC 2136 TSIG)", "https://datatracker.ietf.org/doc/html/rfc2136") {
+    Rfc2136("Self-Hosted DNS (RFC 2136 TSIG)", "https://datatracker.ietf.org/doc/html/rfc2136") {
         keys: [server, key_name], secrets: [key_secret],
         optional algorithm: String = DEFAULT_TSIG,
         bind: [server],
-        hint: "填写权威 DNS 地址与 TSIG Key",
+        hint: "Enter the authoritative DNS server address and TSIG key.",
         validate(algorithm): parse_rfc2136_tsig(server, key_name, key_secret, algorithm),
         build: {
             let (srv, name, key_bytes, alg) = parse_rfc2136_tsig(server, key_name, key_secret, algorithm)?;
@@ -237,7 +237,7 @@ dns_providers! {
         keys: [tenant_id, client_id, subscription_id, resource_group], secrets: [client_secret],
         optional environment: Option<String> = null,
         bind: [environment, tenant_id],
-        hint: "environment 可填 public、china 或 usgovernment。",
+        hint: "environment accepts public, china, or usgovernment.",
         build: DnsUpdater::new_azuredns(providers::azuredns::AzureDnsConfig {
             tenant_id: tenant_id.clone(), client_id: client_id.clone(),
             subscription_id: subscription_id.clone(), resource_group: resource_group.clone(),
@@ -246,7 +246,7 @@ dns_providers! {
             request_timeout: TIMEOUT,
         }),
     }
-    BaiduCloud as "baiducloud"("百度智能云 DNS", "https://cloud.baidu.com/product/dns") {
+    BaiduCloud as "baiducloud"("Baidu Cloud DNS", "https://cloud.baidu.com/product/dns") {
         keys: [access_key], secrets: [secret_key],
         build: DnsUpdater::new_baiducloud(access_key, secret_key, TIMEOUT),
     }
@@ -254,7 +254,7 @@ dns_providers! {
         keys: [server_url, username, config_name, view_name], secrets: [password],
         optional skip_deploy: bool = false,
         bind: [server_url],
-        hint: "server_url 填写可信的 BlueCat 服务地址。",
+        hint: "Set server_url to a trusted BlueCat server address.",
         build: DnsUpdater::new_bluecatv2(providers::bluecatv2::BluecatV2Config {
             server_url: server_url.clone(), username: username.clone(),
             config_name: config_name.clone(), view_name: view_name.clone(),
@@ -268,7 +268,7 @@ dns_providers! {
     ClouDns as "cloudns"("ClouDNS", "https://www.cloudns.net/") {
         keys: [auth_id], secrets: [auth_password],
         optional sub_account: bool = false,
-        hint: "子账号填写子账号 ID 并启用 sub_account。",
+        hint: "For a sub-account, enter the sub-account ID and enable sub_account.",
         build: DnsUpdater::new_cloudns(
             (!*sub_account).then_some(auth_id), sub_account.then_some(auth_id), auth_password, TIMEOUT,
         ),
@@ -371,7 +371,7 @@ dns_providers! {
         optional managed_zone: Option<String> = null,
         optional impersonate_service_account: Option<String> = null,
         optional private_zone: bool = false,
-        hint: "填写服务账号 JSON 内容，managed_zone 可留空。",
+        hint: "Paste the service account JSON; managed_zone can be left blank.",
         build: DnsUpdater::new_google_cloud_dns(providers::google_cloud_dns::GoogleCloudDnsConfig {
             project_id: project_id.clone(), service_account_json: service_account_json.clone(),
             managed_zone: managed_zone.clone(),
@@ -391,15 +391,15 @@ dns_providers! {
         keys: [], secrets: [api_token],
         build: DnsUpdater::new_hostinger(api_token, TIMEOUT),
     }
-    HuaweiCloud as "huaweicloud"("华为云 DNS", "https://www.huaweicloud.com/") {
+    HuaweiCloud as "huaweicloud"("Huawei Cloud DNS", "https://www.huaweicloud.com/") {
         keys: [access_key, region], secrets: [secret_key],
-        hint: "填写华为云区域标识，例如 cn-north-4。",
+        hint: "Enter the Huawei Cloud region ID, e.g. cn-north-4.",
         build: DnsUpdater::new_huaweicloud(access_key, secret_key, region, TIMEOUT),
     }
     Hurricane("Hurricane Electric", "https://dns.he.net/") {
         keys: [], secrets: [credentials],
         txt_only: true,
-        hint: "credentials 填写以区域域名为键、更新令牌为值的 JSON 对象。",
+        hint: "Set credentials to a JSON object mapping zone domain names to update tokens.",
         build: DnsUpdater::new_hurricane(
             serde_json::from_str(credentials).context("invalid Hurricane credentials JSON")?, TIMEOUT,
         ),
@@ -507,7 +507,7 @@ dns_providers! {
     }
     OracleCloud as "oraclecloud"("Oracle Cloud DNS", "https://www.oracle.com/cloud/networking/dns/") {
         keys: [tenancy_ocid, user_ocid, fingerprint, region, compartment_ocid], secrets: [private_key_pem],
-        hint: "使用未加密的 PKCS#8 RSA 私钥。",
+        hint: "Use an unencrypted PKCS#8 RSA private key.",
         build: DnsUpdater::new_oraclecloud(providers::oraclecloud::OracleCloudConfig {
             tenancy_ocid: tenancy_ocid.clone(), user_ocid: user_ocid.clone(),
             fingerprint: fingerprint.clone(), region: region.clone(),
@@ -519,7 +519,7 @@ dns_providers! {
         keys: [], secrets: [application_key, application_secret, consumer_key],
         optional endpoint: Option<String> = null,
         bind: [endpoint],
-        hint: "endpoint 默认 ovh-eu，也可填 ovh-us 或 ovh-ca。",
+        hint: "endpoint defaults to ovh-eu; ovh-us and ovh-ca are also supported.",
         build: DnsUpdater::new_ovh(
             application_key, application_secret, consumer_key, endpoint.as_deref().unwrap_or("ovh-eu").parse()?, TIMEOUT,
         ),
@@ -529,7 +529,7 @@ dns_providers! {
         optional endpoint: Option<String> = null,
         optional server_name: Option<String> = null,
         bind: [endpoint],
-        hint: "endpoint 默认 http://localhost:8081。",
+        hint: "endpoint defaults to http://localhost:8081.",
         build: DnsUpdater::new_pdns(
             api_key, endpoint.as_deref(), server_name.as_deref(), TIMEOUT,
         ),
@@ -570,7 +570,7 @@ dns_providers! {
     Transip("TransIP", "https://www.transip.eu/") {
         keys: [login], secrets: [private_key_pem],
         optional global_key: bool = false,
-        hint: "填写 RSA 私钥，按密钥设置选择 global_key。",
+        hint: "Paste the RSA private key and set global_key according to your key settings.",
         build: DnsUpdater::new_transip(login, private_key_pem, *global_key, TIMEOUT),
     }
     UltraDns as "ultradns"("UltraDNS", "https://vercara.com/authoritative-dns") {
@@ -584,7 +584,7 @@ dns_providers! {
         optional team_id: Option<String> = null,
         build: DnsUpdater::new_vercel(auth_token, team_id.as_deref(), TIMEOUT),
     }
-    Volcengine("火山引擎 DNS", "https://www.volcengine.com/") {
+    Volcengine("Volcengine DNS", "https://www.volcengine.com/") {
         keys: [access_key], secrets: [secret_key],
         optional region: Option<String> = null,
         build: DnsUpdater::new_volcengine(providers::volcengine::VolcengineConfig {
@@ -602,12 +602,12 @@ dns_providers! {
     }
     Wedos("WEDOS", "https://www.wedos.com/") {
         keys: [], secrets: [api_token],
-        hint: "提交记录时会同时提交该区域中所有待处理的修改。",
+        hint: "Submitting records also commits all pending changes in the zone.",
         build: DnsUpdater::new_wedos(api_token, TIMEOUT),
     }
     YandexCloud as "yandexcloud"("Yandex Cloud DNS", "https://cloud.yandex.com/services/dns") {
         keys: [folder_id], secrets: [iam_token_b64],
-        hint: "填写 Base64 编码的服务账号密钥 JSON。",
+        hint: "Enter the Base64-encoded service account key JSON.",
         build: DnsUpdater::new_yandexcloud(providers::yandexcloud::YandexCloudConfig {
             folder_id: folder_id.clone(), iam_token_b64: iam_token_b64.clone(),
             request_timeout: TIMEOUT,
