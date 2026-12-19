@@ -16,5 +16,18 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-targets --all-features
       - run: cargo check --locked --no-default-features --lib
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' || github.ref == 'refs/heads/main'
         run: cargo build --release --locked
+      - name: Package binary
+        if: github.ref == 'refs/heads/main'
+        run: |
+          target/release/nifty --help
+          platform=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          tar -czf "nifty-$platform-$(uname -m).tar.gz" -C target/release nifty
+      - uses: actions/upload-artifact@v7
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: nifty-${{ runner.os }}-${{ runner.arch }}
+          path: nifty-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0

@@ -72,6 +72,17 @@ flowchart LR
 
 ## 快速开始
 
+### 下载预编译版本
+
+| 平台 | 下载最新版 |
+| --- | --- |
+| Linux x86_64（glibc） | [nifty-linux-x86_64.tar.gz](https://github.com/socoldkiller/nifty/releases/latest/download/nifty-linux-x86_64.tar.gz) |
+| macOS Apple Silicon | [nifty-macos-arm64.tar.gz](https://github.com/socoldkiller/nifty/releases/latest/download/nifty-macos-arm64.tar.gz) |
+
+解压后在所在目录运行 `./nifty up`，打开 [本机控制台](http://127.0.0.1:17890) 即可配置。在 [Releases](https://github.com/socoldkiller/nifty/releases/latest) 可以下载 SHA-256 校验文件。macOS 版本未经 Apple 公证。
+
+### 从源码编译
+
 > [!NOTE]
 > **编译要求**：项目使用了 Rust 标准库的 IP 地址分类接口，需用 `rustup` 在项目根目录编译。[rust-toolchain.toml](rust-toolchain.toml) 会自动切换至 Rust nightly；嵌入 Nifty 的 Rust 项目同样需要使用 nightly。
 
