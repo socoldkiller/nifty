@@ -20,7 +20,7 @@ cargo build --release --locked
 | 命令 | 用途 |
 | --- | --- |
 | `certpilot setup` | 仅运行配置界面，保存后另行启动 `up` |
-| `certpilot check` | 检查出口、网关和磁盘证书，不创建映射 |
+| `certpilot check` | 检查出口、网关、磁盘证书，并执行公网入站回连检测（有 UPnP 时临时借用高位端口并立即清理） |
 | `certpilot up` | 持续维护映射、DDNS、证书，提供本机 API 和 SSE |
 | `certpilot renew` | 单次检查和续签，使用 `renew --force` 强制签发 |
 
@@ -31,6 +31,7 @@ cargo build --release --locked
 - **DNS-01** 支持通配符。提供商可选 `cloudflare`、`ali_dns`、`tencent_cloud`、`route53`、`rfc2136`。配置 DNS 后会同时维护 DDNS，可能替换同名 A 或 AAAA 记录。只有通配符时，会使用第一个去掉通配符的域名同步地址。
 - **HTTP-01** 将 `[challenge]` 改为 `mode = "http01_standalone"` 并设置 `local_port = 0`，由 UPnP 临时借用外部 TCP 80。可删去整个 `[dns]` 并自行配置解析。禁用 UPnP 时要指定非零本机验证端口，自行确保公网 TCP 80 可达。IPv6 还需检查防火墙及 AAAA 记录。此模式不支持通配符。
 - **端口映射** 支持 UPnP IGD 和 NAT-PMP/PCP 回退。`protocol` 可选 `tcp`、`udp`、`both`。有限业务租约的续租间隔取配置值和租期一半中的较小值。路由器接受映射并不能保证公网可达。
+- **网络检查** 后台每轮检查出口。IPv4 DDNS 以 WAN 或 STUN 为准，只有 HTTP 返回地址时跳过 A 记录更新。`certpilot check` 和控制台「立即 Check」还会请求 `ifconfig.co` 发起 TCP 回连，在本机临时监听并核验连接。回连结果仅随本次检查返回。
 - **外部重载** 在根级设置 `reload_hook`，命令由 `sh -c` 执行，可读取环境变量 `CERTPILOT_CERT_PATH` 和 `CERTPILOT_KEY_PATH`。守护进程内执行失败会在下一次成功的证书检查时重试。重试标记不跨进程保存。单次 `renew` 返回重载错误时请检查并手动重载业务服务。
 - **配置更新** 保存后可从 `GET /api/tasks` 或 `GET /api/events` 查看进度。响应里的 `applied` 表示已提交给运行时。若为 `boot_failed`，查看 Supervisor 的错误，修正后重新保存。新实例启动前会停止旧实例。修改 `api_bind` 需要重启，命令行 `--bind` 优先。控制面只应提供给可信本机用户。
 - **旧版迁移** 文件中的 `[deploy].reload_hook` 读取时迁移为根级 `reload_hook`，旧的 `deploy_hook` 和 `check_local_port` 不再执行。配置入口为 `POST /api/config`，旧的 `/api/setup` 和 `/api/verify-dns` 已移除。

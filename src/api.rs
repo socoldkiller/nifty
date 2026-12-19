@@ -199,12 +199,10 @@ async fn sse_events(
 
 async fn trigger_check(State(st): State<Arc<ApiState>>) -> Response {
     let report = match st.runtime.as_ref().and_then(|rt| rt.network()) {
-        Some(n) => Ok(n.check_now().await),
+        Some(n) => Ok(n.check_with_inbound().await),
         None => {
             let cfg = st.cfg.read().unwrap().clone().unwrap_or_default();
-            run_one_shot_check(&cfg)
-                .await
-                .inspect(|r| st.bus.set_check(r.clone()))
+            run_one_shot_check(&cfg).await
         }
     };
     match report {

@@ -61,6 +61,9 @@ impl RunningService {
     pub async fn check_now(&self) -> NetworkReport {
         self.net.check_now().await
     }
+    pub async fn check_with_inbound(&self) -> NetworkReport {
+        self.net.check_with_inbound().await
+    }
 
     pub async fn shutdown(self) {
         self.bus.set_stage("shutting_down");

@@ -1,4 +1,5 @@
 mod mapper;
+mod probe;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -6,267 +7,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use stunclient::StunClient;
-use tokio::net::UdpSocket;
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, IpProtocol, TimingConfig, UpnpConfig};
 use crate::events::{EventBus, EventLevel, TaskStatus, WorkerId, WorkerReporter};
-use crate::state::{IpSample, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus};
-use crate::workers::BoxFuture;
+use crate::state::{InboundCheck, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus};
 pub use mapper::{
     ChainedPortMapper, GatewayInfo, NatPmpPortMapper, PortMapper, RouterPortRule, UpnpPortMapper,
     default_port_mapper,
 };
+pub use probe::{
+    DefaultIpProber, IpProbeSamples, PublicIpProber, evaluate_public_ip, is_public_v4, is_public_v6,
+};
 
 pub const EPHEMERAL_PORT_LEASE_SECS: u32 = 180;
-
-#[derive(Clone, Debug, Default)]
-pub struct IpProbeSamples {
-    pub lan_ip: Option<IpAddr>,
-    pub local_global_v6: Vec<Ipv6Addr>,
-    pub stun_v4: Vec<(String, Result<Ipv4Addr, String>)>,
-    pub http_v4: Vec<(String, Result<Ipv4Addr, String>)>,
-    pub http_v6: Vec<(String, Result<Ipv6Addr, String>)>,
-}
-
-pub trait PublicIpProber: Send + Sync {
-    fn probe(&self, timeout: Duration) -> BoxFuture<'_, IpProbeSamples>;
-}
-
-pub struct DefaultIpProber {
-    http: reqwest::Client,
-}
-
-impl DefaultIpProber {
-    pub fn new() -> Result<Self> {
-        Ok(Self {
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .user_agent("certpilot/0.1")
-                .build()
-                .context("initialize HTTP IP probe client")?,
-        })
-    }
-}
-
-impl PublicIpProber for DefaultIpProber {
-    fn probe(&self, timeout: Duration) -> BoxFuture<'_, IpProbeSamples> {
-        Box::pin(async move {
-            let lan_ip = local_ip_address::local_ip().ok();
-            let local_global_v6 = local_ip_address::list_afinet_netifas()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(_, ip)| match ip {
-                    IpAddr::V6(v6) if is_public_v6(v6) => Some(v6),
-                    _ => None,
-                })
-                .collect();
-            let (s1, s2, h1, h2, h6) = tokio::join!(
-                probe_stun("stun.miwifi.com:3478", timeout),
-                probe_stun("stun.cloudflare.com:3478", timeout),
-                probe_http(&self.http, "https://4.ipw.cn", false, timeout),
-                probe_http(&self.http, "https://1.1.1.1/cdn-cgi/trace", true, timeout),
-                probe_http::<Ipv6Addr>(&self.http, "https://6.ipw.cn", false, timeout),
-            );
-            IpProbeSamples {
-                lan_ip,
-                local_global_v6,
-                stun_v4: vec![sample("stun:miwifi", s1), sample("stun:cloudflare", s2)],
-                http_v4: vec![sample("http:4.ipw.cn", h1), sample("http:cf-trace", h2)],
-                http_v6: vec![sample("http:6.ipw.cn", h6)],
-            }
-        })
-    }
-}
-
-fn sample<T>(source: &str, result: Result<T>) -> (String, Result<T, String>) {
-    (source.into(), result.map_err(|e| format!("{e:#}")))
-}
-
-async fn probe_stun(server: &str, timeout: Duration) -> Result<Ipv4Addr> {
-    let addr = tokio::time::timeout(timeout, tokio::net::lookup_host(server))
-        .await
-        .context("dns timeout")?
-        .with_context(|| format!("resolve STUN server {server}"))?
-        .find(SocketAddr::is_ipv4)
-        .context("no IPv4 STUN addr")?;
-    let udp = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .context("bind STUN socket")?;
-    let mut c = StunClient::new(addr);
-    c.set_timeout(timeout.min(Duration::from_secs(3)));
-    c.set_retry_interval(Duration::from_millis(800));
-    match tokio::time::timeout(timeout, c.query_external_address_async(&udp))
-        .await
-        .context("stun timeout")?
-        .context("query STUN address")?
-    {
-        SocketAddr::V4(v4) => Ok(*v4.ip()),
-        SocketAddr::V6(_) => bail!("unexpected IPv6 STUN reply"),
-    }
-}
-
-async fn probe_http<T: std::str::FromStr<Err = std::net::AddrParseError>>(
-    client: &reqwest::Client,
-    url: &str,
-    cf_trace: bool,
-    timeout: Duration,
-) -> Result<T> {
-    let text = client
-        .get(url)
-        .timeout(timeout)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await
-        .context("read IP probe response")?;
-    let raw = if cf_trace {
-        text.lines()
-            .find_map(|l| l.strip_prefix("ip="))
-            .unwrap_or("")
-            .trim()
-    } else {
-        text.trim()
-    };
-    raw.parse::<T>()
-        .with_context(|| format!("invalid IP payload: {raw}"))
-}
-
-pub fn is_public_v4(ip: Ipv4Addr) -> bool {
-    // DDNS also excludes multicast and the two anycast exceptions in 192.0.0.0/24.
-    ip.is_global() && !ip.is_multicast() && !matches!(ip.octets(), [192, 0, 0, _])
-}
-
-pub fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)
-}
-
-fn collect_samples<T: Copy + Into<IpAddr>>(
-    list: &[(String, Result<T, String>)],
-    is_pub: fn(T) -> bool,
-    out: &mut Vec<IpSample>,
-) -> Vec<T> {
-    let mut valid = Vec::new();
-    for (src, res) in list {
-        match res {
-            Ok(ip) => {
-                if is_pub(*ip) {
-                    valid.push(*ip);
-                }
-                out.push(IpSample {
-                    source: src.clone(),
-                    ip: Some((*ip).into()),
-                    error: None,
-                });
-            }
-            Err(e) => out.push(IpSample {
-                source: src.clone(),
-                ip: None,
-                error: Some(e.clone()),
-            }),
-        }
-    }
-    valid
-}
-
-fn unanimous(ips: &[Ipv4Addr]) -> Option<Ipv4Addr> {
-    let first = *ips.first()?;
-    ips.iter().all(|ip| *ip == first).then_some(first)
-}
-
-/// Cross-check UPnP WAN IP, UDP STUN, direct HTTP probes, and IPv6 to prevent dirty DDNS writes.
-pub fn evaluate_public_ip(
-    gw: &GatewayInfo,
-    raw: &IpProbeSamples,
-    upnp_enabled: bool,
-) -> PublicIpReport {
-    let mut samples = Vec::new();
-    if let Some(wan) = gw.wan_ip {
-        samples.push(IpSample {
-            source: "upnp:wan".into(),
-            ip: Some(wan.into()),
-            error: None,
-        });
-    }
-    let stun_ips = collect_samples(&raw.stun_v4, is_public_v4, &mut samples);
-    let http_ips = collect_samples(&raw.http_v4, is_public_v4, &mut samples);
-    let http_v6 = collect_samples(&raw.http_v6, is_public_v6, &mut samples);
-
-    let selected_ipv6 = http_v6
-        .into_iter()
-        .find(|ip| raw.local_global_v6.contains(ip))
-        .or_else(|| raw.local_global_v6.first().copied());
-    let mut advice = Vec::new();
-    if upnp_enabled && !gw.upnp_available {
-        advice
-            .push("未发现 UPnP / NAT-PMP / PCP 路由器，请开启 UPnP/NAT-PMP 或手动端口转发".into());
-    }
-
-    let stun_ok = unanimous(&stun_ips);
-    let (verdict, selected_ipv4) = if let Some(wan) = gw.wan_ip.filter(|ip| !is_public_v4(*ip)) {
-        advice.push(format!(
-            "WAN IP 为非公网 ({wan})，判定 CGNAT/双层 NAT，阻止写入 IPv4 DDNS"
-        ));
-        if selected_ipv6.is_some() {
-            advice.push("检测到公网 IPv6，可走 IPv6（注意放行路由 IPv6 防火墙）".into());
-        }
-        (PublicIpStatus::CgnatOrDoubleNat, None)
-    } else if let Some(wan) = gw.wan_ip.filter(|ip| is_public_v4(*ip)) {
-        if stun_ips.iter().any(|s| *s != wan) {
-            advice.push(format!(
-                "WAN ({wan}) 与 STUN ({stun_ips:?}) 不一致，疑似多出口漂移，拒绝写 DDNS"
-            ));
-            (PublicIpStatus::MultiEgressDrift, None)
-        } else if http_ips.iter().any(|ip| *ip != wan) {
-            advice.push(format!(
-                "HTTP 探针 ({http_ips:?}) 偏离 WAN ({wan})，疑似透明代理，已采信 WAN"
-            ));
-            (PublicIpStatus::ProxyInterference, Some(wan))
-        } else {
-            (PublicIpStatus::Verified, Some(wan))
-        }
-    } else if stun_ips.len() >= 2 && stun_ok.is_none() {
-        advice.push(format!(
-            "多 STUN 节点 IP 冲突 ({stun_ips:?})，疑似多出口池，拒绝写 DDNS"
-        ));
-        (PublicIpStatus::MultiEgressDrift, None)
-    } else if let Some(stun_ip) = stun_ok {
-        if http_ips.iter().any(|ip| *ip != stun_ip) {
-            advice.push(format!(
-                "HTTP 探针偏离 STUN ({stun_ip})，疑似透明 HTTP 代理，已采信 STUN"
-            ));
-            (PublicIpStatus::ProxyInterference, Some(stun_ip))
-        } else {
-            (PublicIpStatus::Verified, Some(stun_ip))
-        }
-    } else if let Some(http_ip) = unanimous(&http_ips) {
-        (PublicIpStatus::Verified, Some(http_ip))
-    } else if http_ips.len() >= 2 {
-        advice.push(format!("HTTP 探针多出口冲突 ({http_ips:?})，拒绝写 DDNS"));
-        (PublicIpStatus::MultiEgressDrift, None)
-    } else if selected_ipv6.is_some() {
-        (PublicIpStatus::Verified, None)
-    } else {
-        advice.push("未探测到可用公网 IPv4/IPv6".into());
-        (PublicIpStatus::NoPublicIp, None)
-    };
-
-    PublicIpReport {
-        verdict,
-        selected_ipv4,
-        selected_ipv6,
-        lan_ip: raw.lan_ip,
-        gateway_ip: gw.gateway_ip,
-        gateway_admin_url: gw.gateway_ip.map(|ip| format!("http://{ip}")),
-        samples,
-        advice,
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpChangeEvent {
@@ -585,6 +342,114 @@ impl NetworkWorker {
         report
     }
 
+    /// Run egress check plus on-demand inbound TCP reachability probes (IPv4 and IPv6).
+    pub async fn check_with_inbound(self: &Arc<Self>) -> NetworkReport {
+        let mut report = self.check_now().await;
+        if !self.prober.supports_inbound_probe() || self.tracker.is_closed() {
+            return report;
+        }
+        let (v4, v6) = tokio::join!(
+            self.probe_inbound_v4(&report),
+            self.probe_inbound_v6(&report)
+        );
+        report.inbound = v4.into_iter().chain(v6).collect();
+        report
+    }
+
+    async fn probe_inbound_v4(self: &Arc<Self>, report: &NetworkReport) -> Option<InboundCheck> {
+        let v4 = report.egress.ddns_targets()?.0?;
+        let _mapping_guard;
+        let (listener, ext, lease) = if !self.upnp.enabled {
+            match TcpListener::bind((Ipv4Addr::UNSPECIFIED, self.upnp.local_port)).await {
+                Ok(l) => (l, self.upnp.external_port, None),
+                Err(e) => {
+                    return Some(InboundCheck::inconclusive(
+                        "ipv4",
+                        "local",
+                        self.upnp.external_port,
+                        format!(
+                            "未开启 UPnP 且本机端口 {} 不可临时监听（可能已被业务占用）: {e}",
+                            self.upnp.local_port
+                        ),
+                    ));
+                }
+            }
+        } else if !report.upnp_available {
+            return Some(InboundCheck::inconclusive(
+                "ipv4",
+                "upnp",
+                self.upnp.external_port,
+                "未检测到 UPnP/NAT-PMP 网关，无法借用临时端口验证 IPv4 公网回连",
+            ));
+        } else {
+            let l = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    return Some(InboundCheck::inconclusive(
+                        "ipv4",
+                        "local",
+                        0,
+                        format!("绑定临时 IPv4 端口失败: {e}"),
+                    ));
+                }
+            };
+            let local_port = l.local_addr().ok()?.port();
+            let base = if local_port >= 1024 {
+                local_port
+            } else {
+                49_152
+            };
+            let ext = if base == self.upnp.external_port {
+                base ^ 1
+            } else {
+                base
+            };
+            _mapping_guard = self.tracker.token();
+            match self.borrow_tcp(ext, local_port, 60).await {
+                Ok(Some(lease)) => (l, ext, Some(lease)),
+                Ok(None) => return None,
+                Err(e) => {
+                    return Some(InboundCheck::inconclusive(
+                        "ipv4",
+                        "upnp",
+                        ext,
+                        format!("借用临时 UPnP 端口失败: {e:#}"),
+                    ));
+                }
+            }
+        };
+        let res = self
+            .prober
+            .probe_inbound(IpAddr::V4(v4), ext, listener, self.timing.op_timeout())
+            .await;
+        if let Some(lease) = lease {
+            lease.release().await;
+        }
+        res
+    }
+
+    async fn probe_inbound_v6(self: &Arc<Self>, report: &NetworkReport) -> Option<InboundCheck> {
+        let v6 = report.egress.selected_ipv6?;
+        let listener = match TcpListener::bind((v6, 0)).await {
+            Ok(l) => l,
+            Err(_) => match TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    return Some(InboundCheck::inconclusive(
+                        "ipv6",
+                        "local",
+                        0,
+                        format!("绑定临时 IPv6 端口失败: {e}"),
+                    ));
+                }
+            },
+        };
+        let port = listener.local_addr().ok()?.port();
+        self.prober
+            .probe_inbound(IpAddr::V6(v6), port, listener, self.timing.op_timeout())
+            .await
+    }
+
     fn publish_check(&self, report: &NetworkReport, mapping_errors: Vec<String>) {
         let mut summary = public_ip_summary(&report.egress);
         let status = match report.egress.verdict {
@@ -901,7 +766,7 @@ impl NetworkWorker {
                     self.reporter.idle("stopped");
                     break;
                 }
-                _ = ip_tick.tick() => { let _ = self.check_now().await; }
+                _ = ip_tick.tick() => { self.check_now().await; }
                 _ = upnp_tick.tick(), if self.upnp.enabled => self.map_business_port_best_effort().await,
             }
         }
@@ -931,18 +796,30 @@ pub async fn perform_check(
         egress: evaluate_public_ip(&gw, &raw, upnp_enabled),
         upnp_available: gw.upnp_available,
         mapped_ports,
+        inbound: Vec::new(),
     }
 }
 
 pub async fn run_one_shot_check(cfg: &Config) -> Result<NetworkReport> {
-    let mapper = default_port_mapper(cfg.timing.op_timeout());
-    let prober = DefaultIpProber::new()?;
-    Ok(perform_check(cfg.upnp.enabled, &cfg.timing, &mapper, &prober, Vec::new()).await)
+    let mapper = Arc::new(default_port_mapper(cfg.timing.op_timeout()));
+    let prober = Arc::new(DefaultIpProber::new()?);
+    let net = Arc::new(NetworkWorker::new(
+        cfg.upnp.clone(),
+        cfg.timing.clone(),
+        mapper,
+        prober,
+        EventBus::new(),
+    ));
+    let report = net.check_with_inbound().await;
+    net.tracker.close();
+    net.tracker.wait().await;
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::InboundReachability;
 
     fn with_mapping(status: MapStatus) -> NetState {
         let mut state = NetState::default();
@@ -962,6 +839,7 @@ mod tests {
             egress: evaluate_public_ip(&GatewayInfo::default(), &IpProbeSamples::default(), true),
             upnp_available: false,
             mapped_ports: Vec::new(),
+            inbound: Vec::new(),
         }
     }
 
@@ -1009,5 +887,102 @@ mod tests {
                 .record_probe(&report)
                 .should_rebind
         );
+    }
+
+    #[tokio::test]
+    async fn manual_check_tracks_temporary_mapping_and_keeps_inbound_local() {
+        use crate::workers::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        const LAN: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        struct MockNet {
+            probing: tokio::sync::Notify,
+            adds: AtomicUsize,
+            removes: AtomicUsize,
+        }
+        impl PortMapper for MockNet {
+            fn discover(&self, _: Duration) -> BoxFuture<'_, GatewayInfo> {
+                Box::pin(async move {
+                    GatewayInfo {
+                        gateway_ip: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                        wan_ip: Some(Ipv4Addr::new(120, 20, 30, 40)),
+                        upnp_available: true,
+                    }
+                })
+            }
+            fn add_port(
+                &self,
+                _: IpProtocol,
+                _: u16,
+                _: SocketAddr,
+                _: u32,
+                _: &str,
+            ) -> BoxFuture<'_, Result<()>> {
+                self.adds.fetch_add(1, SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn remove_port(&self, _: IpProtocol, _: u16) -> BoxFuture<'_, Result<()>> {
+                self.removes.fetch_add(1, SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn local_ip_for_gateway(&self, _: Ipv4Addr) -> Option<IpAddr> {
+                Some(LAN)
+            }
+        }
+        impl PublicIpProber for MockNet {
+            fn supports_inbound_probe(&self) -> bool {
+                true
+            }
+            fn probe(&self, _: Duration) -> BoxFuture<'_, IpProbeSamples> {
+                Box::pin(std::future::ready(IpProbeSamples::default()))
+            }
+            fn probe_inbound(
+                &self,
+                ip: IpAddr,
+                port: u16,
+                _: TcpListener,
+                _: Duration,
+            ) -> BoxFuture<'_, Option<InboundCheck>> {
+                Box::pin(async move {
+                    self.probing.notify_one();
+                    tokio::task::yield_now().await;
+                    Some(InboundCheck {
+                        protocol: if ip.is_ipv4() { "ipv4" } else { "ipv6" },
+                        status: InboundReachability::Reachable,
+                        source: "mock",
+                        port,
+                        detail: None,
+                    })
+                })
+            }
+        }
+
+        let mock = Arc::new(MockNet {
+            probing: tokio::sync::Notify::new(),
+            adds: AtomicUsize::new(0),
+            removes: AtomicUsize::new(0),
+        });
+        let net = Arc::new(NetworkWorker::new(
+            UpnpConfig::default(),
+            TimingConfig::default(),
+            mock.clone(),
+            mock.clone(),
+            EventBus::new(),
+        ));
+
+        let check = net.check_with_inbound();
+        tokio::pin!(check);
+        tokio::select! {
+            biased;
+            _ = mock.probing.notified() => assert_eq!(net.tracker.len(), 1),
+            _ = &mut check => panic!("expected an inbound probe"),
+        }
+        let report = check.await;
+        assert_eq!(report.inbound.len(), 1);
+        assert_eq!(report.inbound[0].status, InboundReachability::Reachable);
+        assert_eq!((mock.adds.load(SeqCst), mock.removes.load(SeqCst)), (1, 1));
+        assert!(net.tracker.is_empty());
+        assert!(net.last_check().await.unwrap().inbound.is_empty());
+        assert!(net.bus.snapshot().last_check.unwrap().inbound.is_empty());
     }
 }

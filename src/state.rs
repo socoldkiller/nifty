@@ -64,11 +64,48 @@ pub struct MappedPort {
     pub local_port: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundReachability {
+    Reachable,
+    Unreachable,
+    Inconclusive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct InboundCheck {
+    pub protocol: &'static str,
+    pub status: InboundReachability,
+    pub source: &'static str,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl InboundCheck {
+    pub(crate) fn inconclusive(
+        protocol: &'static str,
+        source: &'static str,
+        port: u16,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            protocol,
+            status: InboundReachability::Inconclusive,
+            source,
+            port,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct NetworkReport {
     pub egress: PublicIpReport,
     pub upnp_available: bool,
     pub mapped_ports: Vec<MappedPort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbound: Vec<InboundCheck>,
 }
 
 #[derive(Clone, Debug, Serialize)]

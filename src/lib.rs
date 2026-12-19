@@ -16,6 +16,9 @@ pub use events::{
     WorkerReporter,
 };
 pub use futures_core::future::BoxFuture;
-pub use state::{MappedPort, NetworkReport, PublicIpReport, PublicIpStatus, SystemSnapshot};
+pub use state::{
+    InboundCheck, InboundReachability, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus,
+    SystemSnapshot,
+};
 pub use supervisor::{CertPilot, HotReloadDaemon, RunningService, ServiceBackends};
 pub use workers::acme::{CertRenewalResult, DynamicCertResolver};

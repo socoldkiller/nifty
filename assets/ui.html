@@ -28,7 +28,7 @@
   </div>
   <div class="card">
     <div class="row" style="justify-content:space-between"><b>1. 家宽出口与网络体检</b><button class="s" onclick="runCheck()">立即 Check</button></div>
-    <div id="chk" class="m">点击 Check 执行 UPnP WAN + STUN + 直连 HTTP 交叉验证。</div>
+    <div id="chk" class="m">点击 Check 执行 UPnP WAN + STUN + 直连 HTTP 交叉验证及公网入站回连检测。</div>
   </div>
   <div class="card">
     <b>2. 域名与 DNS 凭证</b>
@@ -167,7 +167,12 @@ async function runCheck(){
 function drawChk(d){
   if(!d?.egress) return; const e=d.egress, gw=e.gateway_admin_url?` <a class="bang" href="${esc(e.gateway_admin_url)}" target="_blank" title="路由器后台">!</a>`:'';
   const maps=(d.mapped_ports||[]).map(m=>`${String(m.protocol||'').toUpperCase()} ${m.external_port}->${m.local_port}`).join(', ');
+  const inbound=(d.inbound||[]).map(i=>{
+    const st=i.status==='reachable'?'可达':i.status==='unreachable'?'不可达':'未确定';
+    return `${String(i.protocol||'').toUpperCase()} <b>${st}</b> (${esc(i.source)}:${esc(i.port)}) ${esc(i.detail)}`;
+  }).join(' | ');
   $('chk').innerHTML=`<div>裁决:<b>${esc(e.verdict)}</b> v4:<b>${esc(e.selected_ipv4||'-')}</b> v6:<b>${esc(e.selected_ipv6||'-')}</b> UPnP:<b>${d.upnp_available?'可用':'不可用'}</b>${maps?` 映射:<b>${esc(maps)}</b>`:''}${gw}</div>`
+    +(inbound?`<div class="m">入站回连: ${inbound}</div>`:'')
     +`<div class="m">${(e.samples||[]).map(s=>esc(s.source)+'='+esc(s.ip||s.error)).join(' | ')}</div>`
     +(e.advice||[]).map(a=>`<div class="hint">${esc(a)}</div>`).join('');
 }
