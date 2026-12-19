@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>CertPilot</title>
+<title>Nifty</title>
 <style>
   :root{--bg:#0f172a;--card:#1e293b;--m:#94a3b8;--t:#f1f5f9;--a:#38bdf8;--w:#f59e0b;--b:#334155}
   *{box-sizing:border-box} body{margin:0;font:14px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--t)}
@@ -23,7 +23,7 @@
 <body>
 <div class="wrap">
   <div class="card">
-    <b>CertPilot</b> <span class="m" id="stage">stage: init</span> · <span class="m" id="cert">cert: -</span> · <span class="m" id="sse">SSE...</span>
+    <b>Nifty</b> <span class="m" id="stage">stage: init</span> · <span class="m" id="cert">cert: -</span> · <span class="m" id="sse">SSE...</span>
     <div class="m">纯本机控制面 (127.0.0.1)，不转发业务流量</div>
   </div>
   <div class="card">
@@ -36,7 +36,7 @@
       <div class="g"><input id="domains" placeholder="域名（逗号分隔，支持 *.example.com）" onblur="detectNs()" /></div>
       <div><select id="mode" onchange="toggleHttp01()"><option value="dns01">DNS-01 (推荐)</option><option value="http01">HTTP-01 (临时 80)</option></select></div>
       <div id="http01_box" style="width:110px;display:none"><input id="http01_port" type="number" value="0" placeholder="0=随机" title="HTTP-01 本机监听端口（UPnP 模式填 0 自动随机端口）" /></div>
-      <div class="row" style="margin:0"><select id="prov" onchange="renderProv()"></select><a id="bang" class="bang" href="#" target="_blank" title="直达创建 API 密钥">!</a></div>
+      <div class="row" style="margin:0"><select id="prov" onchange="renderProv()"></select><a id="bang" class="bang" href="#" target="_blank" rel="noopener noreferrer" title="服务商网站或凭证说明">!</a></div>
     </div>
     <div id="hints" class="hint"></div>
     <div id="fields" class="row"></div>
@@ -64,7 +64,7 @@ function toggleHttp01(){ $('http01_box').style.display=$('mode').value==='http01
 async function readJson(r){ const t=await r.text(); try{return JSON.parse(t);}catch{return {ok:false,error:t||('HTTP '+r.status)};} }
 (async()=>{
   guides=await readJson(await fetch('/api/providers'));
-  $('prov').innerHTML='<option value="">无 DNS（仅 HTTP-01）</option>'+guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}</option>`).join('');
+  $('prov').innerHTML='<option value="">无 DNS（仅 HTTP-01）</option>'+guides.map(g=>`<option value="${g.id}">${esc(g.display_name)}${g.txt_only?' · 仅 TXT':''}</option>`).join('');
   const c=await readJson(await fetch('/api/config'));
   existingCfg=!!c.exists;
   $('restart').hidden=!c.restart_required;
@@ -105,22 +105,35 @@ function renderProv(prefill){
   $('bang').style.display=''; $('hints').style.display='';
   const src=prefill||(savedDns&&savedDns.provider===g.id?savedDns:null);
   const keepSecret=existingCfg&&savedProvider===g.id;
-  $('bang').href=g.token_url; $('hints').innerHTML=g.hints.map(h=>'• '+esc(h)).join('<br>');
+  $('bang').href=g.token_url;
+  const hints=[...g.hints];
+  if(g.txt_only) hints.push('仅 DNS-01，不更新 A / AAAA。验证时会覆盖并清空对应的单值 TXT，请使用专用记录。');
+  $('hints').innerHTML=hints.map(h=>'• '+esc(h)).join('<br>');
   $('fields').innerHTML=g.fields.map(f=>{
-    const isSec=['api_token','secret_key','key_secret'].includes(f);
-    const val=(src&&src.provider===g.id&&!isSec&&src[f])?esc(src[f]):'';
-    const ph=isSec&&keepSecret?`${f}（留空保持已存密钥）`:f;
-    return `<div class="g"><input id="f_${f}" type="${isSec?'password':'text'}" value="${val}" placeholder="${esc(ph)}" /></div>`;
+    const isSec=g.secrets.includes(f), value=src?.provider===g.id&&!isSec?src[f]:null;
+    if(typeof g.defaults[f]==='boolean')
+      return `<label><input id="f_${f}" type="checkbox" ${(value??g.defaults[f])?'checked':''}> ${esc(f)}</label>`;
+    const note=isSec&&keepSecret?'（留空保持已存密钥）':Object.hasOwn(g.defaults,f)?'（可选）':'';
+    return `<label class="g">${esc(f+note)}<input id="f_${f}" type="${isSec?'password':'text'}" value="${esc(value)}" autocomplete="off" /></label>`;
   }).join('');
 }
+// Password inputs strip line breaks, so retain the original pasted PEM until the next edit.
+const multiline=new WeakMap();
+$('fields').addEventListener('paste',e=>{
+  const el=e.target, text=e.clipboardData.getData('text');
+  if(el.type==='password' && text.includes('\n')){
+    e.preventDefault(); el.value='••••••••'; multiline.set(el,text.trim());
+  }
+});
+$('fields').addEventListener('input',e=>multiline.delete(e.target));
 function dnsCfg(){
   const g=guides.find(x=>x.id===$('prov').value); if(!g) return null;
   const obj={provider:g.id};
   for(const f of g.fields){
-    const val=($('f_'+f)?.value||'').trim();
-    if(f==='region') obj[f]=val||null;
-    else if(f==='algorithm') obj[f]=val||'hmac-sha256';
-    else obj[f]=val;
+    const el=$('f_'+f);
+    if(el.type==='checkbox'){ obj[f]=el.checked; continue; }
+    const val=multiline.get(el)??el.value.trim();
+    obj[f]=val || (Object.hasOwn(g.defaults,f) ? g.defaults[f] : '');
   }
   return obj;
 }
@@ -152,6 +165,8 @@ async function saveCfg(){
   const j=await readJson(r);
   if(j.ok){
     existingCfg=true; savedProvider=cfg.dns?.provider||null; savedDns=cfg.dns;
+    if(savedDns) for(const f of guides.find(g=>g.id===savedProvider).secrets) savedDns[f]='';
+    renderProv();
     $('restart').hidden=!j.restart_required;
     $('msg').textContent='已保存 '+j.path+(j.applied?'，启动结果见下方任务状态':'');
   }

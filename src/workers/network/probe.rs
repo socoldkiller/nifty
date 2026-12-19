@@ -323,7 +323,7 @@ fn collect_samples<T: Copy + Into<IpAddr>>(
 fn bound_client(addr: IpAddr) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
-        .user_agent("certpilot/0.1")
+        .user_agent("nifty/0.1")
         .local_address(addr)
         .build()
         .context("initialize IP probe HTTP client")

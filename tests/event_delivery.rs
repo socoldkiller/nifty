@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use certpilot::{BoxFuture, EventBus, EventHandler, EventLevel, TaskEvent, TaskStatus, WorkerId};
+use nifty::{BoxFuture, EventBus, EventHandler, EventLevel, TaskEvent, TaskStatus, WorkerId};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 

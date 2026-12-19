@@ -1,15 +1,15 @@
 [package]
-name = "certpilot"
+name = "nifty"
 version = "0.1.0"
 edition = "2024"
 description = "Non-gateway Rust UPnP + DDNS + ACME (DNS-01/HTTP-01) orchestrator with SSE task events and home-broadband egress checks"
 
 [lib]
-name = "certpilot"
+name = "nifty"
 path = "src/lib.rs"
 
 [[bin]]
-name = "certpilot"
+name = "nifty"
 path = "src/main.rs"
 required-features = ["cli"]
 

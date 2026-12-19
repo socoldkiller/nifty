@@ -20,5 +20,5 @@ pub use state::{
     InboundCheck, InboundReachability, MappedPort, NetworkReport, PublicIpReport, PublicIpStatus,
     SystemSnapshot,
 };
-pub use supervisor::{CertPilot, HotReloadDaemon, RunningService, ServiceBackends};
+pub use supervisor::{HotReloadDaemon, Nifty, RunningService, ServiceBackends};
 pub use workers::acme::{CertRenewalResult, DynamicCertResolver};

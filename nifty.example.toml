@@ -1,4 +1,4 @@
-# 复制到 certpilot.toml 后替换域名和凭证。请先用专用测试子域名。
+# 复制到 nifty.toml 后替换域名和凭证。请先用专用测试子域名。
 domains = ["home.example.com"]
 api_bind = "127.0.0.1:17890"
 # 外部服务可选。由 sh -c 执行，请按实际环境修改。
@@ -27,6 +27,6 @@ key_path = "./data/privkey.pem"
 
 [timing]
 op_timeout_secs = 5
-ip_check_secs = 120
+ip_check_secs = 900
 upnp_renew_secs = 1500
 acme_check_secs = 43200

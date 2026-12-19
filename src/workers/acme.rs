@@ -535,7 +535,7 @@ pub async fn run_http01_standalone(
                     .borrow_tcp(80, bound_port, EPHEMERAL_PORT_LEASE_SECS)
                     .await?;
             }
-            if ctx.dns.is_configured() {
+            if ctx.dns.ddns_enabled() {
                 let ddns_v6 = v6.filter(|_| sync_v6);
                 ctx.dns
                     .sync_domains(&ctx.ddns_domains, v4, ddns_v6, true)
@@ -757,8 +757,8 @@ impl AcmeWorker {
         let mut child = Command::new("sh");
         child
             .args(["-c", cmd])
-            .env("CERTPILOT_CERT_PATH", &self.cfg.acme.cert_path)
-            .env("CERTPILOT_KEY_PATH", &self.cfg.acme.key_path)
+            .env("NIFTY_CERT_PATH", &self.cfg.acme.cert_path)
+            .env("NIFTY_KEY_PATH", &self.cfg.acme.key_path)
             .kill_on_drop(true);
         let timeout = self.cfg.timing.hook_timeout();
         let st = tokio::time::timeout(timeout, child.status())

@@ -9,9 +9,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+pub use crate::workers::dns::providers::{
+    CLOUDFLARE_TOKEN_DEEP_LINK, DnsProviderConfig, DnsProviderGuide, DnsProviderId,
+    all_provider_guides, match_provider_by_ns_hosts,
+};
 
-pub const CLOUDFLARE_TOKEN_DEEP_LINK: &str = "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_dns%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=CertPilot";
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempFileGuard<'a>(Option<&'a Path>);
 impl Drop for TempFileGuard<'_> {
@@ -27,10 +30,7 @@ pub fn write_atomic(path: &Path, data: &[u8], private_0600: bool) -> Result<()> 
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p).with_context(|| format!("create directory {}", p.display()))?;
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("certpilot");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("nifty");
     let tmp = path.with_file_name(format!(
         ".{name}.tmp.{}.{}",
         std::process::id(),
@@ -278,7 +278,29 @@ impl Config {
         );
         match (&self.challenge, &self.dns) {
             (ChallengeMode::Dns01, None) => bail!("DNS-01 requires dns credentials"),
-            (_, Some(dns)) => dns.validate_credentials(),
+            (_, Some(dns)) => {
+                if dns.id().txt_only() {
+                    ensure!(
+                        self.challenge == ChallengeMode::Dns01,
+                        "TXT-only providers require DNS-01"
+                    );
+                    let mut owners = HashSet::new();
+                    for domain in self.normalized_domains() {
+                        let mut owner = strip_wildcard(&domain);
+                        if dns.id() == DnsProviderId::DuckDns {
+                            let sub = owner
+                                .strip_suffix(".duckdns.org")
+                                .context("DuckDNS requires a duckdns.org subdomain")?;
+                            owner = sub.rsplit('.').next().unwrap_or_default().to_owned();
+                        }
+                        ensure!(
+                            owners.insert(owner),
+                            "single-value TXT provider cannot validate overlapping domains: {domain}"
+                        );
+                    }
+                }
+                dns.validate_credentials()
+            }
             (ChallengeMode::Http01Standalone { .. }, None) => Ok(()),
         }
     }
@@ -304,7 +326,7 @@ impl Config {
     pub fn redacted(&self) -> Self {
         let mut clone = self.clone();
         if let Some(dns) = &mut clone.dns {
-            dns.secret_mut().clear();
+            dns.clear_secrets();
         }
         clone
     }
@@ -319,129 +341,6 @@ pub enum ChallengeMode {
         #[serde(default)]
         local_port: u16,
     },
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DnsProviderId {
-    Cloudflare,
-    AliDns,
-    TencentCloud,
-    Route53,
-    Rfc2136,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "provider", rename_all = "snake_case")]
-pub enum DnsProviderConfig {
-    Cloudflare {
-        api_token: String,
-    },
-    AliDns {
-        access_key: String,
-        secret_key: String,
-        #[serde(default)]
-        region: Option<String>,
-    },
-    TencentCloud {
-        secret_id: String,
-        secret_key: String,
-        #[serde(default)]
-        region: Option<String>,
-    },
-    Route53 {
-        access_key: String,
-        secret_key: String,
-        #[serde(default)]
-        region: Option<String>,
-    },
-    Rfc2136 {
-        server: String,
-        key_name: String,
-        key_secret: String,
-        #[serde(default)]
-        algorithm: String,
-    },
-}
-
-impl DnsProviderConfig {
-    pub fn id(&self) -> DnsProviderId {
-        match self {
-            Self::Cloudflare { .. } => DnsProviderId::Cloudflare,
-            Self::AliDns { .. } => DnsProviderId::AliDns,
-            Self::TencentCloud { .. } => DnsProviderId::TencentCloud,
-            Self::Route53 { .. } => DnsProviderId::Route53,
-            Self::Rfc2136 { .. } => DnsProviderId::Rfc2136,
-        }
-    }
-
-    /// Minimum record TTL accepted by the provider's standard/free tier (600s for AliDNS/DNSPod).
-    pub fn min_ttl(&self) -> u32 {
-        match self {
-            Self::AliDns { .. } | Self::TencentCloud { .. } => 600,
-            _ => 60,
-        }
-    }
-
-    fn secret_mut(&mut self) -> &mut String {
-        match self {
-            Self::Cloudflare { api_token } => api_token,
-            Self::AliDns { secret_key, .. }
-            | Self::TencentCloud { secret_key, .. }
-            | Self::Route53 { secret_key, .. } => secret_key,
-            Self::Rfc2136 { key_secret, .. } => key_secret,
-        }
-    }
-
-    pub fn validate_credentials(&self) -> Result<()> {
-        match self {
-            Self::Cloudflare { api_token } => require_non_empty("Cloudflare api_token", api_token),
-            Self::AliDns {
-                access_key: id,
-                secret_key: sec,
-                ..
-            }
-            | Self::TencentCloud {
-                secret_id: id,
-                secret_key: sec,
-                ..
-            }
-            | Self::Route53 {
-                access_key: id,
-                secret_key: sec,
-                ..
-            } => {
-                require_non_empty("DNS key id", id)?;
-                require_non_empty("DNS secret key", sec)
-            }
-            Self::Rfc2136 {
-                server,
-                key_name,
-                key_secret,
-                algorithm,
-            } => crate::workers::dns::parse_rfc2136_tsig(server, key_name, key_secret, algorithm)
-                .map(|_| ()),
-        }
-    }
-
-    pub fn redacted(&self) -> Self {
-        let mut clone = self.clone();
-        clone.secret_mut().clear();
-        clone
-    }
-
-    pub fn preserve_blank_secrets(&mut self, prev: &Self) {
-        if self.id() == prev.id() && self.secret_mut().trim().is_empty() {
-            let mut copy = prev.clone();
-            *self.secret_mut() = std::mem::take(copy.secret_mut());
-        }
-    }
-}
-
-impl fmt::Debug for DnsProviderConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DnsProviderConfig({:?}, <redacted>)", self.id())
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -498,7 +397,7 @@ impl Default for UpnpConfig {
             external_port: 443,
             local_port: 443,
             lease_secs: 3600,
-            description: "certpilot".into(),
+            description: "nifty".into(),
         }
     }
 }
@@ -540,7 +439,7 @@ impl Default for TimingConfig {
     fn default() -> Self {
         Self {
             op_timeout_secs: 5,
-            ip_check_secs: 120,
+            ip_check_secs: 900,
             upnp_renew_secs: 1500,
             acme_check_secs: 43200,
         }
@@ -560,72 +459,4 @@ impl TimingConfig {
     pub fn hook_timeout(&self) -> Duration {
         Duration::from_secs((self.op_timeout_secs * 12).max(15))
     }
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct DnsProviderGuide {
-    pub id: DnsProviderId,
-    pub display_name: &'static str,
-    pub token_url: &'static str,
-    pub fields: &'static [&'static str],
-    pub hints: &'static [&'static str],
-}
-
-const PROVIDER_GUIDES: &[DnsProviderGuide] = &[
-    DnsProviderGuide {
-        id: DnsProviderId::Cloudflare,
-        display_name: "Cloudflare",
-        token_url: CLOUDFLARE_TOKEN_DEEP_LINK,
-        fields: &["api_token"],
-        hints: &["点 ! 自动预填 Zone:Read + Zone:DNS:Edit 权限，创建后复制 Token"],
-    },
-    DnsProviderGuide {
-        id: DnsProviderId::AliDns,
-        display_name: "阿里云 DNS (AliDNS)",
-        token_url: "https://ram.console.aliyun.com/users",
-        fields: &["access_key", "secret_key"],
-        hints: &["新建 RAM 子账号，授 AliyunDNSFullAccess"],
-    },
-    DnsProviderGuide {
-        id: DnsProviderId::TencentCloud,
-        display_name: "腾讯云 DNS (DNSPod CAM)",
-        token_url: "https://console.cloud.tencent.com/cam/capi",
-        fields: &["secret_id", "secret_key"],
-        hints: &["使用腾讯云 CAM SecretId/SecretKey，授 QcloudDNSPodFullAccess"],
-    },
-    DnsProviderGuide {
-        id: DnsProviderId::Route53,
-        display_name: "AWS Route53",
-        token_url: "https://console.aws.amazon.com/iam/home#/users",
-        fields: &["access_key", "secret_key", "region"],
-        hints: &["新建 IAM 用户并附加 AmazonRoute53FullAccess"],
-    },
-    DnsProviderGuide {
-        id: DnsProviderId::Rfc2136,
-        display_name: "自建 DNS (RFC 2136 TSIG)",
-        token_url: "https://datatracker.ietf.org/doc/html/rfc2136",
-        fields: &["server", "key_name", "key_secret", "algorithm"],
-        hints: &["填写权威 DNS 地址与 TSIG Key"],
-    },
-];
-
-pub fn all_provider_guides() -> &'static [DnsProviderGuide] {
-    PROVIDER_GUIDES
-}
-
-pub fn match_provider_by_ns_hosts(ns_hosts: &[String]) -> Option<DnsProviderId> {
-    ns_hosts.iter().find_map(|raw| {
-        let h = raw.trim_end_matches('.').to_ascii_lowercase();
-        if h.ends_with(".cloudflare.com") {
-            Some(DnsProviderId::Cloudflare)
-        } else if h.ends_with(".alidns.com") || h.ends_with(".hichina.com") {
-            Some(DnsProviderId::AliDns)
-        } else if h.ends_with(".dnspod.net") || h.ends_with(".dnsv1.com") {
-            Some(DnsProviderId::TencentCloud)
-        } else if h.contains(".awsdns-") {
-            Some(DnsProviderId::Route53)
-        } else {
-            None
-        }
-    })
 }

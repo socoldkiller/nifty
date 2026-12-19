@@ -176,34 +176,39 @@ impl UpnpPortMapper {
     }
 }
 
+fn gateway_info(gw: &Gateway<IgdTokio>, wan: Option<IpAddr>) -> GatewayInfo {
+    GatewayInfo {
+        gateway_ip: match gw.addr.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        },
+        wan_ip: match wan {
+            Some(IpAddr::V4(v4)) => Some(v4),
+            _ => None,
+        },
+        upnp_available: true,
+    }
+}
+
 impl PortMapper for UpnpPortMapper {
     fn discover(&self, timeout: Duration) -> BoxFuture<'_, GatewayInfo> {
         Box::pin(async move {
-            let (gw, fresh) = match Self::search_igd(timeout).await {
-                Ok(gw) => {
-                    *self.gw.lock().await = Some(gw.clone());
-                    (gw, true)
-                }
-                Err(_) => match self.gw.lock().await.clone() {
-                    Some(g) => (g, false),
-                    None => return GatewayInfo::default(),
-                },
-            };
-            let gateway_ip = match gw.addr.ip() {
-                IpAddr::V4(v4) => Some(v4),
-                IpAddr::V6(_) => None,
-            };
-            let (wan_ip, upnp_available) =
-                match tokio::time::timeout(timeout, gw.get_external_ip()).await {
-                    Ok(Ok(IpAddr::V4(ip))) => (Some(ip), true),
-                    Ok(Ok(IpAddr::V6(_))) => (None, true),
-                    _ => (None, fresh),
-                };
-            GatewayInfo {
-                gateway_ip,
-                wan_ip,
-                upnp_available,
+            let cached = self.gw.lock().await.clone();
+            if let Some(gw) = cached
+                && let Ok(Ok(ip)) = tokio::time::timeout(timeout, gw.get_external_ip()).await
+            {
+                return gateway_info(&gw, Some(ip));
             }
+            let Ok(gw) = Self::search_igd(timeout).await else {
+                *self.gw.lock().await = None;
+                return GatewayInfo::default();
+            };
+            *self.gw.lock().await = Some(gw.clone());
+            let wan = tokio::time::timeout(timeout, gw.get_external_ip())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok);
+            gateway_info(&gw, wan)
         })
     }
 

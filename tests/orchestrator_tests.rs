@@ -8,29 +8,29 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use certpilot::api::{ApiState, bind_loopback, build_router};
-use certpilot::config::{
+use dns_update::{DnsRecord, DnsRecordType};
+use hickory_resolver::config::{LookupIpStrategy, ResolveHosts, ServerOrderingStrategy};
+use nifty::api::{ApiState, bind_loopback, build_router};
+use nifty::config::{
     AcmeConfig, ChallengeMode, Config, DnsProviderConfig, DnsProviderId, IpProtocol,
     PortMappingMode, TimingConfig, UpnpConfig, all_provider_guides, match_provider_by_ns_hosts,
     normalize_domain, strip_wildcard, write_atomic,
 };
-use certpilot::state::{EventBus, EventLevel, MappedPort, PublicIpStatus, TaskStatus, WorkerId};
-use certpilot::supervisor::{CertPilot, HotReloadDaemon, ServiceBackends};
-use certpilot::workers::BoxFuture;
-use certpilot::workers::acme::{
+use nifty::state::{EventBus, EventLevel, MappedPort, PublicIpStatus, TaskStatus, WorkerId};
+use nifty::supervisor::{HotReloadDaemon, Nifty, ServiceBackends};
+use nifty::workers::BoxFuture;
+use nifty::workers::acme::{
     AcmeClient, ChallengeContext, DynamicCertResolver, IssuedCert, account_path_for_env,
     bind_http01_listeners, dns01_challenge_fqdn, inspect_cert, run_dns01_batch,
     run_http01_standalone,
 };
-use certpilot::workers::dns::{
+use nifty::workers::dns::{
     DnsClient, DnsWorker, public_resolver_config, public_resolver_opts, zone_origin,
 };
-use certpilot::workers::network::{
+use nifty::workers::network::{
     ChainedPortMapper, GatewayInfo, IpProbeSamples, NatPmpPortMapper, NetworkWorker, PortMapper,
     PublicIpProber, RouterPortRule, evaluate_public_ip, is_public_v4, is_public_v6,
 };
-use dns_update::{DnsRecord, DnsRecordType};
-use hickory_resolver::config::{LookupIpStrategy, ResolveHosts, ServerOrderingStrategy};
 use tokio::net::TcpListener;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -465,7 +465,7 @@ fn test_config(dir: &tempfile::TempDir, local_port: u16, challenge: ChallengeMod
             external_port: 8443,
             local_port,
             lease_secs: 3600,
-            description: "certpilot-test".into(),
+            description: "nifty-test".into(),
         },
         acme: AcmeConfig {
             staging: true,
@@ -626,7 +626,7 @@ async fn dns01_startup_sequence_cleanup_and_graceful_shutdown() {
     let (deps, dns) = live_deps(Ipv4Addr::new(120, 20, 30, 40), Arc::clone(&log));
 
     let (tx, mut events) = tokio::sync::mpsc::channel(128);
-    let guard = CertPilot::start_with_backends(
+    let guard = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps,
         EventBus::builder().handler(tx).build().unwrap(),
@@ -688,7 +688,7 @@ async fn dns01_startup_sequence_cleanup_and_graceful_shutdown() {
         return_mismatched_key: false,
     });
     assert!(
-        CertPilot::start_with_backends(
+        Nifty::start_with_backends(
             test_config(&dir2, 8443, ChallengeMode::Dns01),
             deps2,
             EventBus::new(),
@@ -718,10 +718,9 @@ async fn http01_standalone_ephemeral_port80_and_strict_bind() {
         8443,
         ChallengeMode::Http01Standalone { local_port: 0 },
     );
-    let guard =
-        CertPilot::start_with_backends(cfg, deps, EventBus::new(), CancellationToken::new())
-            .await
-            .expect("http01 boot");
+    let guard = Nifty::start_with_backends(cfg, deps, EventBus::new(), CancellationToken::new())
+        .await
+        .expect("http01 boot");
 
     let seq = log.lock().unwrap().clone();
     let pos = |k: &str| {
@@ -812,7 +811,7 @@ async fn cgnat_skips_v4_ddns_and_ipv6_rotation_cascades() {
 
     let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
     cfg.timing.ip_check_secs = 1;
-    let guard = CertPilot::start_with_backends(cfg, deps, bus, CancellationToken::new())
+    let guard = Nifty::start_with_backends(cfg, deps, bus, CancellationToken::new())
         .await
         .expect("cgnat v6 boot");
     assert_eq!(
@@ -856,7 +855,7 @@ async fn cgnat_skips_v4_ddns_and_ipv6_rotation_cascades() {
 #[tokio::test]
 async fn api_tasks_sse_loopback_guard_and_config_hot_reload() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = dir.path().join("certpilot.toml");
+    let cfg_path = dir.path().join("nifty.toml");
     let pub_ip = Ipv4Addr::new(120, 20, 30, 88);
     let log = Arc::new(Mutex::new(Vec::new()));
 
@@ -1149,7 +1148,7 @@ async fn renew_once_domain_change_staging_switch_and_key_validation_before_disk_
     // 1. Expiring cert renews and runs reload_hook once without touching UPnP.
     let log1 = Arc::new(Mutex::new(Vec::new()));
     let (deps1, _) = live_deps(Ipv4Addr::new(120, 20, 30, 40), Arc::clone(&log1));
-    let ev1 = CertPilot::renew_once_with_backends(cfg.clone(), false, deps1, EventBus::new())
+    let ev1 = Nifty::renew_once_with_backends(cfg.clone(), false, deps1, EventBus::new())
         .await
         .unwrap();
     assert!(ev1.renewed && ev1.days_left > 30 && count_lines(&reload_log) == 1);
@@ -1158,7 +1157,7 @@ async fn renew_once_domain_change_staging_switch_and_key_validation_before_disk_
     // 2. Fresh cert skips without --force, renews with --force.
     let (deps2, _) = live_deps(Ipv4Addr::new(120, 20, 30, 40), Arc::default());
     assert!(
-        !CertPilot::renew_once_with_backends(cfg.clone(), false, deps2, EventBus::new())
+        !Nifty::renew_once_with_backends(cfg.clone(), false, deps2, EventBus::new())
             .await
             .unwrap()
             .renewed
@@ -1174,7 +1173,7 @@ async fn renew_once_domain_change_staging_switch_and_key_validation_before_disk_
         return_mismatched_key: true,
     });
     assert!(
-        CertPilot::renew_once_with_backends(cfg.clone(), true, deps_bad, EventBus::new())
+        Nifty::renew_once_with_backends(cfg.clone(), true, deps_bad, EventBus::new())
             .await
             .is_err()
     );
@@ -1194,7 +1193,7 @@ async fn renew_once_domain_change_staging_switch_and_key_validation_before_disk_
     cfg.acme.staging = false;
 
     let (deps3, _) = live_deps(Ipv4Addr::new(120, 20, 30, 40), Arc::default());
-    let g3 = CertPilot::start_with_backends(
+    let g3 = Nifty::start_with_backends(
         cfg.clone(),
         deps3,
         EventBus::new(),
@@ -1206,7 +1205,7 @@ async fn renew_once_domain_change_staging_switch_and_key_validation_before_disk_
     g3.shutdown().await;
 
     let (deps4, _) = live_deps(Ipv4Addr::new(120, 20, 30, 40), Arc::default());
-    let g4 = CertPilot::start_with_backends(cfg, deps4, EventBus::new(), CancellationToken::new())
+    let g4 = Nifty::start_with_backends(cfg, deps4, EventBus::new(), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -1239,7 +1238,7 @@ async fn quic_dual_stack_partial_upnp_degradation_self_heals_on_check_and_renew(
 
     let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
     cfg.upnp.protocol = PortMappingMode::Both;
-    let guard = CertPilot::start_with_backends(cfg, deps, bus.clone(), CancellationToken::new())
+    let guard = Nifty::start_with_backends(cfg, deps, bus.clone(), CancellationToken::new())
         .await
         .unwrap();
     let h3_tls = guard
@@ -1478,32 +1477,7 @@ async fn dns_retry_min_ttl_and_multi_domain_partial_error_aggregation() {
         TaskStatus::Error
     );
 
-    // 3. Provider min_ttl enforces 600s for AliDNS/TencentCloud.
-    assert_eq!(
-        DnsProviderConfig::AliDns {
-            access_key: "a".into(),
-            secret_key: "s".into(),
-            region: None
-        }
-        .min_ttl(),
-        600
-    );
-    assert_eq!(
-        DnsProviderConfig::TencentCloud {
-            secret_id: "a".into(),
-            secret_key: "s".into(),
-            region: None
-        }
-        .min_ttl(),
-        600
-    );
-    assert_eq!(
-        DnsProviderConfig::Cloudflare {
-            api_token: "t".into()
-        }
-        .min_ttl(),
-        60
-    );
+    // 3. Writes respect the provider's minimum TTL.
     let mut ali = MockDns::new(Arc::default());
     ali.min_ttl = 600;
     let ttls = Arc::clone(&ali.ttls);
@@ -1536,6 +1510,115 @@ async fn dns_retry_min_ttl_and_multi_domain_partial_error_aggregation() {
 }
 
 #[tokio::test]
+async fn dns_provider_forms_build_clients_and_round_trip_secrets() {
+    use serde_json::{from_value, json, to_value};
+
+    let app = build_router(Arc::new(ApiState::new(
+        EventBus::new(),
+        Default::default(),
+        None,
+        None,
+        false,
+    )));
+    let req = Request::get("/api/providers").body(Body::empty()).unwrap();
+    let forms = body_json(app.oneshot(req).await.unwrap()).await;
+    let forms = forms.as_array().unwrap();
+    assert_eq!(forms.len(), all_provider_guides().len());
+    assert_eq!(forms.len(), 78);
+    let mut ids = std::collections::HashSet::new();
+    let mut previous = None;
+    let pem = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
+        .unwrap()
+        .serialize_pem();
+    for form in forms {
+        assert!(ids.insert(form["id"].as_str().unwrap()));
+        let mut data = form["defaults"].clone();
+        data["provider"] = form["id"].clone();
+        for field in form["fields"].as_array().unwrap() {
+            let name = field.as_str().unwrap();
+            if data.get(name).is_none() {
+                data[name] = match name {
+                    "server" => json!("127.0.0.1:53"),
+                    "host" => json!("example.com"),
+                    "base_url" | "server_url" => json!("https://example.com"),
+                    "credentials" => json!(r#"{"example.com":"test-secret"}"#),
+                    "private_key_pem" => json!(pem),
+                    "region" => json!("us-east-1"),
+                    "client_ip" => json!("192.0.2.1"),
+                    _ => json!("YWJj"),
+                };
+            }
+        }
+        let config: DnsProviderConfig = from_value(data).unwrap();
+        config.validate_credentials().unwrap();
+        let client = nifty::workers::dns::DnsProviderClient::from_config(&config)
+            .unwrap_or_else(|err| panic!("{:?}: {err:#}", config.id()));
+        let txt_only = matches!(
+            config.id(),
+            DnsProviderId::DuckDns
+                | DnsProviderId::Ddnss
+                | DnsProviderId::FreeMyIp
+                | DnsProviderId::Hurricane
+        );
+        assert_eq!(form["txt_only"], txt_only);
+        assert_eq!(client.supports_ddns(), !txt_only);
+        let parsed: DnsProviderConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(to_value(parsed).unwrap(), to_value(&config).unwrap());
+        assert_eq!(to_value(config.id()).unwrap(), form["id"]);
+        let ttl = match config.id() {
+            DnsProviderId::AliDns | DnsProviderId::TencentCloud => 600,
+            DnsProviderId::Desec => 3600,
+            DnsProviderId::Joker => 300,
+            _ => 60,
+        };
+        assert_eq!(config.min_ttl(), ttl);
+        let mut masked = config.redacted();
+        let secrets = form["secrets"].as_array().unwrap();
+        assert_eq!(secrets[0], form["secret"]);
+        for secret in secrets {
+            assert_eq!(to_value(&masked).unwrap()[secret.as_str().unwrap()], "");
+        }
+        if let Some(old) = &previous {
+            masked.preserve_blank_secrets(old);
+        }
+        assert!(masked.validate_credentials().is_err());
+        masked.preserve_blank_secrets(&config);
+        assert_eq!(to_value(masked).unwrap(), to_value(&config).unwrap());
+        previous = Some(config);
+    }
+}
+
+#[test]
+fn single_txt_providers_reject_conflicts_and_credentials_stay_on_their_server() {
+    let mut cfg = Config {
+        dns: Some(DnsProviderConfig::DuckDns {
+            token: "unused".into(),
+        }),
+        domains: vec!["demo.duckdns.org".into(), "other.duckdns.org".into()],
+        ..Config::default()
+    };
+    cfg.validate().unwrap();
+    cfg.domains.push("*.demo.duckdns.org".into());
+    assert!(cfg.validate().is_err());
+    cfg.domains.pop();
+    cfg.challenge = ChallengeMode::Http01Standalone { local_port: 80 };
+    assert!(cfg.validate().is_err());
+
+    let old = DnsProviderConfig::Pdns {
+        api_key: "old-key".into(),
+        endpoint: Some("https://one.example.com".into()),
+        server_name: None,
+    };
+    let mut next = DnsProviderConfig::Pdns {
+        api_key: String::new(),
+        endpoint: Some("https://two.example.com".into()),
+        server_name: None,
+    };
+    next.preserve_blank_secrets(&old);
+    assert!(next.validate_credentials().is_err());
+}
+
+#[tokio::test]
 async fn manual_check_and_lan_change_converge_to_ddns_and_upnp() {
     let dir = tempfile::tempdir().unwrap();
     let (ip1, ip2, ip3) = (
@@ -1565,7 +1648,7 @@ async fn manual_check_and_lan_change_converge_to_ddns_and_upnp() {
         dns: Some(dns.clone()),
         acme: Arc::new(MockAcme::ok(Arc::default())),
     };
-    let guard = CertPilot::start_with_backends(
+    let guard = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps,
         bus.clone(),
@@ -1976,7 +2059,7 @@ async fn upnp_target_verification_protects_foreign_hosts_restores_http01_and_cat
         external_port: 443,
         local_port: 443,
         lease_secs: 3600,
-        description: "certpilot-test".into(),
+        description: "nifty-test".into(),
     };
     let timing = TimingConfig {
         op_timeout_secs: 1,
@@ -2039,7 +2122,7 @@ async fn upnp_target_verification_protects_foreign_hosts_restores_http01_and_cat
                 active.internal_port,
                 active.description.as_str()
             ),
-            ("192.168.1.9", bound_port, "certpilot-test-http01")
+            ("192.168.1.9", bound_port, "nifty-test-http01")
         );
         Ok(gen_test_cert("app.example.com"))
     })
@@ -2115,7 +2198,7 @@ async fn upnp_target_verification_protects_foreign_hosts_restores_http01_and_cat
         .unwrap()
         .insert((IpProtocol::Tcp, 8443), foreign_443.clone());
     deps4.mapper = m4.clone();
-    let g4 = CertPilot::start_with_backends(
+    let g4 = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps4,
         bus4.clone(),
@@ -2141,7 +2224,7 @@ async fn upnp_target_verification_protects_foreign_hosts_restores_http01_and_cat
     m5.lie_port = Some(9999);
     let table = m5.table.clone();
     deps5.mapper = Arc::new(m5);
-    let g5 = CertPilot::start_with_backends(
+    let g5 = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps5,
         bus5.clone(),
@@ -2170,7 +2253,7 @@ async fn raii_drop_cleans_up_service_daemon_http01_port80_and_dns01_txt() {
     // 1. Dropping RunningService without calling shutdown() still cancels workers and unmaps UPnP.
     let log1 = Arc::new(Mutex::new(Vec::new()));
     let (deps1, _) = live_deps(pub_ip, Arc::clone(&log1));
-    let svc = CertPilot::start_with_backends(
+    let svc = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps1,
         EventBus::new(),
@@ -2332,7 +2415,7 @@ async fn failed_certificate_write_rolls_back_key_and_rejects_wrong_account() {
         }
         let (deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
         let bus = EventBus::new();
-        let error = CertPilot::renew_once_with_backends(cfg.clone(), true, deps, bus.clone())
+        let error = Nifty::renew_once_with_backends(cfg.clone(), true, deps, bus.clone())
             .await
             .unwrap_err();
         assert_eq!(
@@ -2356,13 +2439,13 @@ async fn failed_certificate_write_rolls_back_key_and_rejects_wrong_account() {
         r#"{"directory":"https://acme-v02.api.letsencrypt.org/directory"}"#,
     )
     .unwrap();
-    let err = CertPilot::renew_once(cfg.clone(), true).await.unwrap_err();
+    let err = Nifty::renew_once(cfg.clone(), true).await.unwrap_err();
     assert!(err.to_string().contains("does not match"), "{err}");
 
     // A file as a parent directory must fail locally, before account creation.
     cfg.acme.account_path =
         account_path_for_env(&cfg.acme.account_path, cfg.acme.staging).join("child.json");
-    let error = CertPilot::renew_once(cfg, true).await.unwrap_err();
+    let error = Nifty::renew_once(cfg, true).await.unwrap_err();
     assert!(error.is::<std::io::Error>());
     assert!(error.to_string().contains("read ACME account"));
 }
@@ -2373,14 +2456,12 @@ async fn failed_reload_retries_without_reissuing() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config(&dir, 8443, ChallengeMode::Dns01);
     cfg.timing.acme_check_secs = 1;
-    cfg.reload_hook = Some(
-        r#"echo attempt >> "$CERTPILOT_CERT_PATH.log"; test -f "$CERTPILOT_CERT_PATH.ready""#
-            .into(),
-    );
+    cfg.reload_hook =
+        Some(r#"echo attempt >> "$NIFTY_CERT_PATH.log"; test -f "$NIFTY_CERT_PATH.ready""#.into());
     let log = Arc::new(Mutex::new(Vec::new()));
     let (deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), log.clone());
     let bus = EventBus::new();
-    let service = CertPilot::start_with_backends(cfg, deps, bus.clone(), CancellationToken::new())
+    let service = Nifty::start_with_backends(cfg, deps, bus.clone(), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -2460,7 +2541,7 @@ async fn abandoned_startup_removes_business_port() {
     let dir = tempfile::tempdir().unwrap();
     let (deps, dns) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
     dns.fail_flag.store(true, Ordering::SeqCst);
-    let start = CertPilot::start_with_backends(
+    let start = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps,
         EventBus::new(),
@@ -2488,7 +2569,7 @@ async fn cancelled_startup_waits_for_txt_cleanup() {
     let (deps, dns) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
     dns.stall_remove.store(true, Ordering::SeqCst);
     let cancel = CancellationToken::new();
-    let start = CertPilot::start_with_backends(
+    let start = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps,
         EventBus::new(),
@@ -2516,7 +2597,7 @@ async fn shutdown_waits_for_dropped_port_lease() {
     let (mut deps, _) = live_deps(Ipv4Addr::new(120, 20, 30, 42), Arc::default());
     let mapper = Arc::new(MockPortMapper::new(GatewayInfo::default(), Arc::default()));
     deps.mapper = mapper.clone();
-    let service = CertPilot::start_with_backends(
+    let service = Nifty::start_with_backends(
         test_config(&dir, 8443, ChallengeMode::Dns01),
         deps,
         EventBus::new(),
@@ -2606,7 +2687,7 @@ async fn sse_does_not_block_shutdown() {
     let url = format!("http://{}/api/events", listener.local_addr().unwrap());
     let state = ApiState::new(EventBus::new(), Default::default(), None, None, false);
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(certpilot::api::serve_listener(
+    let task = tokio::spawn(nifty::api::serve_listener(
         listener,
         Arc::new(state),
         cancel.clone(),

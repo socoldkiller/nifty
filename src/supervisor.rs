@@ -86,7 +86,7 @@ impl Drop for RunningService {
     }
 }
 
-pub struct CertPilot;
+pub struct Nifty;
 
 // The network loop only takes over cleanup once startup has finished.
 struct StartupGuard(Option<Arc<NetworkWorker>>);
@@ -102,7 +102,7 @@ impl Drop for StartupGuard {
     }
 }
 
-impl CertPilot {
+impl Nifty {
     pub async fn start(cfg: Config) -> Result<RunningService> {
         Self::start_with_bus(cfg, EventBus::new()).await
     }
@@ -192,8 +192,13 @@ impl CertPilot {
 
         bus.set_stage("gate_ddns");
         let domains = cfg.ddns_domains();
-        if !dns.is_configured() {
-            bus.reporter(WorkerId::Dns).idle("disabled (no DNS key)");
+        if !dns.ddns_enabled() {
+            let reason = if dns.is_configured() {
+                "DNS-01 only (TXT)"
+            } else {
+                "disabled (no DNS key)"
+            };
+            bus.reporter(WorkerId::Dns).idle(reason);
         } else if let Some((v4, v6)) = initial_check.egress.ddns_targets() {
             if let Some(Err(e)) = cancel
                 .run_until_cancelled(dns.sync_domains(&domains, v4, v6, false))
@@ -220,7 +225,7 @@ impl CertPilot {
 
         bus.set_stage("running");
         let tracker = net.tracker.clone();
-        if dns.is_configured() {
+        if dns.ddns_enabled() {
             tracker.spawn(dns.run_ddns_loop(domains, net.subscribe_ip(), cancel.clone()));
         }
         tracker.spawn(Arc::clone(&net).run_loop(cancel.clone()));
@@ -359,7 +364,7 @@ impl HotReloadDaemon {
         );
         let task = tokio::spawn(async move {
             let Ok(guard) =
-                CertPilot::start_validated(cfg, deps, bus.clone(), stop_child.clone()).await
+                Nifty::start_validated(cfg, deps, bus.clone(), stop_child.clone()).await
             else {
                 if !stop_child.is_cancelled() {
                     bus.set_stage("boot_failed");

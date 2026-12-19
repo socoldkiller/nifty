@@ -1,13 +1,13 @@
+pub(crate) mod providers;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use backon::{ConstantBuilder, ExponentialBuilder, Retryable};
-use base64::Engine;
-use dns_update::providers::route53::Route53Config;
-use dns_update::{DnsRecord, DnsRecordType, DnsUpdater, Error as DnsError, TsigAlgorithm};
+use dns_update::{DnsRecord, DnsRecordType, DnsUpdater, Error as DnsError};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{
     LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
@@ -28,6 +28,7 @@ use crate::config::{
 use crate::events::{EventBus, EventLevel, WorkerId, WorkerReporter};
 use crate::workers::BoxFuture;
 use crate::workers::network::IpChangeEvent;
+pub use providers::build_dns_updater;
 
 const LIVE_PROPAGATION_SETTLE: Duration = Duration::from_secs(2);
 const DNS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,6 +60,9 @@ pub trait DnsClient: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
     fn lookup_txt(&self, fqdn: String) -> BoxFuture<'_, Result<Vec<String>>>;
     fn lookup_ips(&self, fqdn: String) -> BoxFuture<'_, Result<Vec<IpAddr>>>;
+    fn supports_ddns(&self) -> bool {
+        true
+    }
     fn min_ttl(&self) -> u32 {
         60
     }
@@ -67,6 +71,7 @@ pub trait DnsClient: Send + Sync {
 pub struct DnsProviderClient {
     updater: DnsUpdater,
     min_ttl: u32,
+    txt_only: bool,
     last_write: Mutex<Option<Instant>>,
 }
 
@@ -75,6 +80,7 @@ impl DnsProviderClient {
         Ok(Self {
             updater: build_dns_updater(cfg)?,
             min_ttl: cfg.min_ttl(),
+            txt_only: cfg.id().txt_only(),
             last_write: Mutex::new(None),
         })
     }
@@ -126,84 +132,19 @@ fn ensure_fqdn(name: &str) -> String {
     format!("{}.", name.trim().trim_end_matches('.'))
 }
 
-pub(crate) fn parse_rfc2136_tsig<'a>(
-    server: &'a str,
-    key_name: &'a str,
-    key_secret: &str,
-    algorithm: &str,
-) -> Result<(&'a str, &'a str, Vec<u8>, TsigAlgorithm)> {
-    let (srv, name) = (server.trim(), key_name.trim());
-    ensure!(
-        !srv.is_empty() && !name.is_empty() && !key_secret.trim().is_empty(),
-        "RFC 2136 server/key_name/key_secret must not be empty"
-    );
-    dns_update::providers::rfc2136::DnsAddress::try_from(srv).map_err(|_| {
-        anyhow!("RFC 2136 server must be an IP[:port] (optional udp:// or tcp://), got {srv:?}")
-    })?;
-    let key_bytes = base64::engine::general_purpose::STANDARD
-        .decode(key_secret.trim())
-        .context("RFC 2136 key_secret must be valid Base64")?;
-    let alg = match algorithm.trim().to_ascii_lowercase().as_str() {
-        "" | "hmac-sha256" => TsigAlgorithm::HmacSha256,
-        "hmac-sha512" => TsigAlgorithm::HmacSha512,
-        "hmac-sha384" => TsigAlgorithm::HmacSha384,
-        "hmac-sha1" => TsigAlgorithm::HmacSha1,
-        other => bail!("unsupported RFC 2136 TSIG algorithm: {other:?}"),
-    };
-    Ok((srv, name, key_bytes, alg))
-}
-
-pub fn build_dns_updater(cfg: &DnsProviderConfig) -> Result<DnsUpdater> {
-    let t = Some(Duration::from_secs(15));
-    match cfg {
-        DnsProviderConfig::Cloudflare { api_token } => DnsUpdater::new_cloudflare(api_token, t),
-        DnsProviderConfig::AliDns {
-            access_key,
-            secret_key,
-            region,
-        } => DnsUpdater::new_alidns(
-            access_key,
-            secret_key,
-            region.as_deref(),
-            None::<&str>,
-            None::<&str>,
-            t,
-        ),
-        DnsProviderConfig::TencentCloud {
-            secret_id,
-            secret_key,
-            region,
-        } => {
-            DnsUpdater::new_tencentcloud(secret_id, secret_key, region.as_deref(), None::<&str>, t)
-        }
-        DnsProviderConfig::Route53 {
-            access_key,
-            secret_key,
-            region,
-        } => DnsUpdater::new_route53(Route53Config {
-            access_key_id: access_key.clone(),
-            secret_access_key: secret_key.clone(),
-            session_token: None,
-            region: region.clone(),
-            hosted_zone_id: None,
-            private_zone_only: None,
-            endpoint: None,
-        }),
-        DnsProviderConfig::Rfc2136 {
-            server,
-            key_name,
-            key_secret,
-            algorithm,
-        } => {
-            let (srv, name, key_bytes, alg) =
-                parse_rfc2136_tsig(server, key_name, key_secret, algorithm)?;
-            DnsUpdater::new_rfc2136_tsig(srv, name, key_bytes, alg)
-        }
+// Some providers embed credentials in request URLs and include them in transport errors.
+fn provider_error(err: DnsError) -> DnsError {
+    match err {
+        DnsError::Api(msg) if msg.contains("://") => DnsError::Api("DNS API request failed".into()),
+        other => other,
     }
-    .with_context(|| format!("initialize {:?} DNS provider", cfg.id()))
 }
 
 impl DnsClient for DnsProviderClient {
+    fn supports_ddns(&self) -> bool {
+        !self.txt_only
+    }
+
     fn set_rrset(
         &self,
         name: String,
@@ -215,7 +156,8 @@ impl DnsClient for DnsProviderClient {
         Box::pin(async move {
             self.updater
                 .set_rrset(name.as_str(), ty, ttl, records, origin.as_str())
-                .await?;
+                .await
+                .map_err(provider_error)?;
             *self.last_write.lock().await = Some(Instant::now());
             Ok(())
         })
@@ -228,10 +170,14 @@ impl DnsClient for DnsProviderClient {
         records: Vec<DnsRecord>,
         origin: String,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.txt_only && ty == DnsRecordType::TXT {
+            return self.set_rrset(name, ty, ttl, records, origin);
+        }
         Box::pin(async move {
             self.updater
                 .add_to_rrset(name.as_str(), ty, ttl, records, origin.as_str())
-                .await?;
+                .await
+                .map_err(provider_error)?;
             *self.last_write.lock().await = Some(Instant::now());
             Ok(())
         })
@@ -243,10 +189,14 @@ impl DnsClient for DnsProviderClient {
         records: Vec<DnsRecord>,
         origin: String,
     ) -> BoxFuture<'_, Result<()>> {
+        if self.txt_only && ty == DnsRecordType::TXT {
+            return self.set_rrset(name, ty, self.min_ttl, Vec::new(), origin);
+        }
         Box::pin(async move {
             self.updater
                 .remove_from_rrset(name.as_str(), ty, records, origin.as_str())
-                .await?;
+                .await
+                .map_err(provider_error)?;
             Ok(())
         })
     }
@@ -362,6 +312,10 @@ impl DnsWorker {
         self.backend.is_some()
     }
 
+    pub fn ddns_enabled(&self) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.supports_ddns())
+    }
+
     fn require_backend(&self) -> Result<&Arc<dyn DnsClient>> {
         self.backend.as_ref().context("no DNS provider configured")
     }
@@ -373,7 +327,7 @@ impl DnsWorker {
         ipv6: Option<Ipv6Addr>,
         force: bool,
     ) -> Result<()> {
-        let Some(backend) = &self.backend else {
+        let Some(backend) = self.backend.as_ref().filter(|b| b.supports_ddns()) else {
             return Ok(());
         };
         let mut cache = self.write_lock.lock().await;

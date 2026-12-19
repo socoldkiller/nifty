@@ -16,7 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Implementations should use nonblocking I/O and tolerate cancellation on timeout.
 ///
 /// ```
-/// use certpilot::{BoxFuture, EventBus, EventHandler, TaskEvent, WorkerId};
+/// use nifty::{BoxFuture, EventBus, EventHandler, TaskEvent, WorkerId};
 /// use tokio::sync::mpsc;
 ///
 /// struct JsonForwarder(mpsc::Sender<Vec<u8>>);

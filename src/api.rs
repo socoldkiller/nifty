@@ -19,10 +19,10 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, all_provider_guides, is_loopback_authority};
+use crate::config::{Config, is_loopback_authority};
 use crate::events::EventBus;
 use crate::supervisor::HotReloadDaemon;
-use crate::workers::dns::detect_provider_by_ns;
+use crate::workers::dns::{detect_provider_by_ns, providers::provider_forms};
 use crate::workers::network::run_one_shot_check;
 
 const UI_HTML: &str = include_str!("../assets/ui.html");
@@ -71,10 +71,7 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
         )
         .route("/api/events", get(sse_events))
         .route("/api/check", post(trigger_check))
-        .route(
-            "/api/providers",
-            get(|| async { Json(all_provider_guides()) }),
-        )
+        .route("/api/providers", get(|| async { Json(provider_forms()) }))
         .route("/api/detect-ns", post(api_detect_ns))
         .route("/api/config", get(get_config).post(save_config))
         .layer(middleware::from_fn(loopback_guard))
@@ -267,7 +264,8 @@ async fn save_config(
             .ok()
             .flatten()
     });
-    let mut base = serde_json::to_value(prev.clone().unwrap_or_default()).unwrap_or_default();
+    let mut base = serde_json::to_value(prev.as_ref().map(Config::redacted).unwrap_or_default())
+        .unwrap_or_default();
     merge_json(&mut base, patch);
     let mut cfg: Config = match serde_json::from_value(base) {
         Ok(c) => c,

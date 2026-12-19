@@ -336,45 +336,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "certpilot"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "axum",
- "backon",
- "base64 0.22.1",
- "clap",
- "crab_nat",
- "dns-update",
- "futures-core",
- "hickory-resolver",
- "hyper",
- "hyper-util",
- "igd-next",
- "instant-acme",
- "local-ip-address",
- "netdev",
- "psl",
- "rcgen",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "stunclient",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "x509-parser",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1680,6 +1641,45 @@ dependencies = [
  "bytes",
  "libc",
  "log",
+]
+
+[[package]]
+name = "nifty"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "backon",
+ "base64 0.22.1",
+ "clap",
+ "crab_nat",
+ "dns-update",
+ "futures-core",
+ "hickory-resolver",
+ "hyper",
+ "hyper-util",
+ "igd-next",
+ "instant-acme",
+ "local-ip-address",
+ "netdev",
+ "psl",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stunclient",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]

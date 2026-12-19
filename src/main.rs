@@ -5,20 +5,17 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use certpilot::api::{ApiState, bind_loopback, serve_listener};
-use certpilot::config::Config;
-use certpilot::events::EventBus;
-use certpilot::supervisor::{CertPilot, HotReloadDaemon};
-use certpilot::workers::acme::read_cert_days_left;
-use certpilot::workers::network::run_one_shot_check;
+use nifty::api::{ApiState, bind_loopback, serve_listener};
+use nifty::config::Config;
+use nifty::events::EventBus;
+use nifty::supervisor::{HotReloadDaemon, Nifty};
+use nifty::workers::acme::read_cert_days_left;
+use nifty::workers::network::run_one_shot_check;
 
 #[derive(Parser)]
-#[command(
-    name = "certpilot",
-    about = "Non-gateway UPnP + DDNS + ACME orchestrator"
-)]
+#[command(name = "nifty", about = "Non-gateway UPnP + DDNS + ACME orchestrator")]
 struct Cli {
-    #[arg(short, long, default_value = "certpilot.toml")]
+    #[arg(short, long, default_value = "nifty.toml")]
     config: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
@@ -55,7 +52,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "certpilot=info".into()),
+                .unwrap_or_else(|_| "nifty=info".into()),
         )
         .init();
 
@@ -138,7 +135,7 @@ async fn main() -> Result<()> {
             runtime.shutdown().await;
         }
         Cmd::Renew { force } => {
-            let ev = CertPilot::renew_once(Config::load(&cli.config)?, force).await?;
+            let ev = Nifty::renew_once(Config::load(&cli.config)?, force).await?;
             if ev.renewed {
                 println!("Renewed certificate ({} days left)", ev.days_left);
             } else {

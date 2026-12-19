@@ -1,20 +1,20 @@
-//! Serve an Axum app over HTTPS using CertPilot's hot-swappable TLS resolver.
+//! Serve an Axum app over HTTPS using Nifty's hot-swappable TLS resolver.
 use axum::{Router, routing::get};
-use certpilot::{CertPilot, Config, IpProtocol};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use nifty::{Config, IpProtocol, Nifty};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cfg = Config::load("certpilot.toml")?;
+    let cfg = Config::load("nifty.toml")?;
     anyhow::ensure!(
         cfg.upnp.protocol.transports().contains(&IpProtocol::Tcp),
         "this HTTP/1.1 example requires TCP"
     );
     let listener = TcpListener::bind(("0.0.0.0", cfg.upnp.local_port)).await?;
-    let guard = CertPilot::start(cfg).await?;
+    let guard = Nifty::start(cfg).await?;
     let acceptor = TlsAcceptor::from(guard.resolver().server_config()?);
     let result = tokio::select! {
         r = serve(listener, acceptor) => r,
@@ -42,7 +42,7 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor) -> std::io::Result<
 #[tokio::test]
 async fn serves_https_on_loopback() -> anyhow::Result<()> {
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
-    let resolver = std::sync::Arc::new(certpilot::DynamicCertResolver::default());
+    let resolver = std::sync::Arc::new(nifty::DynamicCertResolver::default());
     resolver.load_pem(&cert.cert.pem(), &cert.signing_key.serialize_pem())?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("https://{}/", listener.local_addr()?);
