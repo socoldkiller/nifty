@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +51,7 @@ fn load_best_effort(path: &Path) -> Option<Config> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "nifty=info".into()),
@@ -66,7 +68,6 @@ async fn main() -> Result<()> {
                 shutdown_signal().await;
                 stop.cancel();
             });
-            println!("Wizard UI: http://{bind}");
             let state = Arc::new(ApiState::new(
                 EventBus::new(),
                 cli.config.clone(),
@@ -87,12 +88,13 @@ async fn main() -> Result<()> {
                 Config::default()
             };
             let report = run_one_shot_check(&cfg).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({ "check": report, "cert_days_left": read_cert_days_left(&cfg.acme.cert_path) })
-                )?
-            );
+            let result = serde_json::json!({
+                "check": report,
+                "cert_days_left": read_cert_days_left(&cfg.acme.cert_path),
+            });
+            let mut stdout = io::stdout().lock();
+            serde_json::to_writer_pretty(&mut stdout, &result)?;
+            stdout.write_all(b"\n")?;
         }
         Cmd::Up { bind } => {
             let loaded = load_best_effort(&cli.config);
@@ -136,13 +138,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Renew { force } => {
             let ev = Nifty::renew_once(Config::load(&cli.config)?, force).await?;
-            if ev.renewed {
-                println!("Renewed certificate ({} days left)", ev.days_left);
-            } else {
-                println!(
-                    "Certificate still valid ({} days left); skipped (use --force to override)",
-                    ev.days_left
-                );
+            if !ev.renewed {
+                tracing::info!("use --force to renew the certificate before it is due");
             }
         }
     }

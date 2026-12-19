@@ -64,7 +64,7 @@ let (tx, mut rx) = tokio::sync::mpsc::channel::<TaskEvent>(128);
 let bus = EventBus::builder().handler(tx).build()?;
 let consumer = tokio::spawn(async move {
     while let Some(event) = rx.recv().await {
-        println!("{:?} {}", event.worker, event.message);
+        tracing::debug!(worker = ?event.worker, "received task event: {}", event.message);
     }
 });
 let guard = Nifty::start_with_bus(Config::load("nifty.toml")?, bus).await?;

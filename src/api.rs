@@ -158,7 +158,7 @@ pub async fn serve_listener(
     cancel: CancellationToken,
 ) -> Result<()> {
     tracing::info!(
-        "control & SSE API listening on http://{}",
+        "Wizard UI, control API and SSE available at http://{}",
         listener.local_addr()?
     );
     axum::serve(listener, build_router(state.clone()))
