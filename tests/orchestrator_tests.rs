@@ -1280,11 +1280,11 @@ async fn quic_dual_stack_partial_upnp_degradation_self_heals_on_check_and_renew(
             .any(|op| op.starts_with("upnp_remove"))
     );
     guard.shutdown().await;
-    let seq = log.lock().unwrap().clone();
-    assert!(
-        seq.contains(&"upnp_remove:8443".to_string())
-            && seq.contains(&"upnp_remove_udp:8443".to_string())
-    );
+    {
+        let seq = log.lock().unwrap();
+        assert!(seq.iter().any(|op| op == "upnp_remove:8443"));
+        assert!(seq.iter().any(|op| op == "upnp_remove_udp:8443"));
+    }
 
     // 2. ChainedPortMapper tracks TCP and UDP owners independently on the same external port.
     let log_fb = Arc::new(Mutex::new(Vec::new()));
